@@ -1,0 +1,211 @@
+"""Build the browser-owned Photon module from a local, isolated source snapshot."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import xml.etree.ElementTree as ET
+
+import fetch as F
+from apple_tools import xcode_directory
+
+
+SUPPORTED = {('win', 'x64'), ('mac', 'arm64'), ('linux', 'x64')}
+EXCLUDED_SOURCE = {'.npmrc'}
+
+
+def enabled(args, target_os, arch):
+    return not getattr(args, 'no_netdisk', False) and (target_os, arch) in SUPPORTED
+
+
+def source_directory(root, args):
+    return Path(getattr(args, 'photon_source', None) or root / 'photon-desktop').expanduser().resolve()
+
+
+def source_files(source):
+    try:
+        result = subprocess.run(['git', '-C', str(source), 'ls-files', '-z'],
+                                capture_output=True, check=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise RuntimeError(f'Photon 源码不是可读取的 Git 工作区: {source}') from error
+    names = sorted(n.decode('utf-8') for n in result.stdout.split(b'\0') if n)
+    return [name for name in names if name not in EXCLUDED_SOURCE and not name.startswith('.git/')]
+
+
+def source_identity(root, args, target_os, arch):
+    if not enabled(args, target_os, arch):
+        return {'enabled': False, 'reason': 'disabled' if getattr(args, 'no_netdisk', False) else 'unsupported-target'}
+    source = source_directory(root, args)
+    if not (source / 'package.json').is_file():
+        raise RuntimeError(f'缺少 Photon 源码: {source}；请准备 photon-desktop，或使用 --photon-source 指定；纯浏览器构建可显式 --no-netdisk')
+    head = subprocess.run(['git', '-C', str(source), 'rev-parse', 'HEAD'],
+                          capture_output=True, text=True, check=True).stdout.strip()
+    digest = hashlib.sha256()
+    for name in source_files(source):
+        digest.update(name.encode('utf-8') + b'\0')
+        path = source / name
+        digest.update(path.read_bytes() if path.is_file() else b'<deleted>')
+        digest.update(b'\0')
+    return {'enabled': True, 'commit': head, 'sourceSha256': digest.hexdigest(),
+            'environment': 'production' if getattr(args, 'env', 'test') == 'prod' else 'sit',
+            'version': json.loads((source / 'package.json').read_text(encoding='utf-8'))['version']}
+
+
+def child_environment(source, scratch, identity):
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(('VITE_', 'PHOTON_INSTALLER_', 'NOMAD_PHOTON_'))}
+    # Never let standalone installer configuration or inherited endpoints change
+    # the embedded environment. Keep private registry configuration outside staging.
+    env.pop('ELECTRON_RUN_AS_NODE', None)
+    env['HUSKY'] = '0'
+    env['GIT_CEILING_DIRECTORIES'] = str(scratch)
+    env['VITE_SENTRY_RELEASE'] = f"photon-desktop@{identity['version']}+{identity['commit'][:12]}-embedded-{identity['environment']}-{identity['sourceSha256'][:12]}"
+    if (source / '.npmrc').is_file():
+        env['NPM_CONFIG_USERCONFIG'] = str(source / '.npmrc')
+    return env
+
+
+def run(command, cwd, env, label, private=False):
+    F.log(label)
+    if F.DRY_RUN:
+        return
+    if private:
+        result = subprocess.run([str(p) for p in command], cwd=cwd, env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if result.returncode:
+            raise RuntimeError(label + '失败；请检查 Photon 私有依赖权限与网络（凭据相关输出未展示）')
+    else:
+        subprocess.run([str(p) for p in command], cwd=cwd, env=env, check=True)
+
+
+def prepare_native_tools(node, target_os, root, cwd, env):
+    if target_os == 'mac':
+        # xcrun's cached SDK can belong to newer Command Line Tools while the
+        # selected compiler belongs to Xcode. Pin both to the same installation.
+        env['DEVELOPER_DIR'] = str(xcode_directory(F.load_config()))
+        env['SDKROOT'] = subprocess.check_output(
+            ['/usr/bin/xcrun', '--sdk', 'macosx', '--show-sdk-path'], env=env, text=True).strip()
+        return
+    if target_os != 'win':
+        return
+    # The adapter's Node-API ABI also works in Electron. Cache official Node
+    # headers rather than requiring each developer to prepare node.lib by hand.
+    info = json.loads(subprocess.check_output([node, '-e',
+        "const p=require('node:path');console.log(JSON.stringify({version:process.versions.node,gyp:p.join(p.dirname(process.execPath),'node_modules/npm/node_modules/node-gyp/bin/node-gyp.js')}))"], text=True))
+    gyp = env.get('npm_config_node_gyp') or info['gyp']
+    if not Path(gyp).is_file():
+        raise RuntimeError('Photon 原生帧适配器需要 node-gyp，请安装完整 Node.js/npm 或设置 npm_config_node_gyp')
+    cache = root / '.tools/photon-node-headers'
+    run([node, gyp, 'install', '--ensure', '--target=' + info['version'], '--devdir=' + str(cache)],
+        cwd, env, '准备 Photon 原生帧适配器的 Node-API 头文件')
+    env['npm_config_node_gyp'] = gyp
+    env['NODE_API_INCLUDE_DIR'] = str(cache / info['version'] / 'include/node')
+
+
+def prepare(root, args, target_os, arch, scratch):
+    if not enabled(args, target_os, arch):
+        if not getattr(args, 'no_netdisk', False):
+            F.log(f'当前 Photon 嵌入模块不支持 {target_os}/{arch}，按现有浏览器能力构建')
+        return None
+    source = source_directory(root, args)
+    if F.DRY_RUN:
+        F.log(f'(dry-run) 隔离构建 Photon {source}，环境 {"production" if args.env == "prod" else "sit"}，组装 Modules/Netdisk（{target_os}/{arch}）')
+        return scratch / 'Netdisk'
+    identity = source_identity(root, args, target_os, arch)
+    if not (source / 'src/main/embedded/runtime.ts').is_file():
+        raise RuntimeError('Photon 源码缺少浏览器嵌入认证；请使用 feature/embed-brower 分支，通过 --photon-source 指定')
+    node = shutil.which('node')
+    if not node or not shutil.which('pnpm'):
+        raise RuntimeError('Photon 构建需要 Node.js 22+ 和 pnpm，请先安装构建工具')
+    check = subprocess.run([node, '-e', "if(typeof require('node:util').parseEnv!=='function')process.exit(1)"], capture_output=True)
+    if check.returncode:
+        raise RuntimeError('Photon 构建需要支持 node:util.parseEnv 的 Node.js，请使用 Node.js 22+')
+    snapshot = scratch / 'photon-source'
+    snapshot.mkdir(parents=True)
+    for name in source_files(source):
+        original = source / name
+        if not original.is_file():
+            continue
+        destination = snapshot / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(original, destination)
+    env = child_environment(source, scratch, identity)
+    if (source / 'node_modules/electron/package.json').is_file():
+        run([node, '-e', "require('node:fs').symlinkSync(process.argv[1],process.argv[2],process.platform==='win32'?'junction':'dir')",
+             source / 'node_modules', snapshot / 'node_modules'], snapshot, env, '复用已安装的 Photon 依赖（不改写原构建输出）')
+    else:
+        run([node, '-e', "const r=require('node:child_process').spawnSync(process.platform==='win32'?'pnpm.cmd':'pnpm',['install','--frozen-lockfile'],{stdio:'inherit',shell:process.platform==='win32'});process.exit(r.status??1)"],
+            snapshot, env, '安装锁定的 Photon 构建依赖', private=True)
+    # An interrupted/cleaned dependency install may retain package.json while
+    # losing the downloaded Electron runtime. pnpm's lockfile check won't fix it.
+    executable = {'mac': 'Electron.app/Contents/MacOS/Electron', 'win': 'electron.exe', 'linux': 'electron'}[target_os]
+    if not (snapshot / 'node_modules/electron/dist' / executable).is_file():
+        env.pop('ELECTRON_SKIP_BINARY_DOWNLOAD', None)
+        run([node, snapshot / 'node_modules/electron/install.js'], snapshot, env,
+            '补齐 Electron 运行文件', private=True)
+    if not (snapshot / 'node_modules/electron/dist' / executable).is_file():
+        raise RuntimeError('Electron 安装未生成目标平台运行文件，请检查下载配置')
+    run([node, snapshot / 'scripts/build-monitoring.mjs', identity['environment']], snapshot, env,
+        '构建 Photon 网盘（' + identity['environment'] + '）')
+    # Reuse the same staging, authentication and native dependency gates as CI.
+    stage = root / 'nomad_desktop/Scripts/experiments/PhotonPackage/stage-runtime.mjs'
+    env['NOMAD_PHOTON_TARGET_ARCH'] = arch
+    module = scratch / 'Netdisk'
+    prepare_native_tools(node, target_os, root, snapshot, env)
+    run([node, stage, snapshot, module, '--asar'], root / 'nomad_desktop', env, '组装 Photon/Electron/播放器及原生帧适配器')
+    if source_identity(root, args, target_os, arch) != identity:
+        raise RuntimeError('Photon 源码在构建期间变化，请重新构建')
+    (module / 'source-pin.json').write_text(json.dumps(identity, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    validate_module(module, root / 'nomad_desktop', target_os, arch, identity['environment'])
+    return module
+
+
+def validate_module(module, browser, target_os, arch, environment):
+    """Fail before signing/sealing if a provider, environment or runtime is missing."""
+    module = module.resolve()
+    metadata = json.loads((module / 'module.json').read_text(encoding='utf-8'))
+    platform = {'win': 'win32', 'mac': 'darwin', 'linux': 'linux'}[target_os]
+    if (metadata.get('id') != 'photon' or metadata.get('schemaVersion') != 1 or
+            metadata.get('authProtocol') != 1 or metadata.get('enabled') is not True or
+            metadata.get('platform') != platform or metadata.get('architecture') != arch or
+            metadata.get('environment') != environment or metadata.get('businessTokenMode') != 'direct'):
+        raise RuntimeError('Photon 模块平台、架构、环境或认证协议不匹配')
+    config = ET.parse(browser / 'Config/RemoteEnvironments.props')
+    expected = next((e.text.strip() for e in config.iter()
+                     if e.tag == ('NomadProductionDomain' if environment == 'production' else 'NomadTestDomain')), None)
+    if not expected or metadata.get('accountApiOrigin') != expected:
+        raise RuntimeError('Photon 账号环境与浏览器不匹配')
+    for key in ['electron', 'application', 'workingDirectory', 'adapter', 'playerIcon', 'playerExecutable']:
+        relative = metadata.get(key)
+        if not isinstance(relative, str) or not relative or Path(relative).is_absolute() or ':' in relative:
+            raise RuntimeError('Photon 模块路径无效: ' + key)
+        path = module / relative
+        if not path.resolve().is_relative_to(module) or not (path.is_dir() if key == 'workingDirectory' else path.is_file()):
+            raise RuntimeError('Photon 模块组件缺失或路径越界: ' + key)
+    if not (module / 'PhotonAdapter/raw-frames.node').is_file():
+        raise RuntimeError('Photon 原生帧适配器缺失')
+    components = json.loads((module / 'runtime-components.json').read_text(encoding='utf-8'))
+    if not components.get('dependencyCheck') or components.get('runtimeValidation') != 'passed':
+        raise RuntimeError('Photon 原生运行依赖尚未通过目标平台验证')
+    if any(p.name.lower() in ['.npmrc', '.env', '.env.local'] for p in module.rglob('*') if p.is_file()):
+        raise RuntimeError('Photon 交付目录混入构建凭据文件')
+    return metadata
+
+
+def validate_payload(root, args, target_os, arch, output):
+    if not enabled(args, target_os, arch):
+        return
+    if target_os == 'mac':
+        apps = list(output.glob('*.app'))
+        if len(apps) != 1:
+            raise RuntimeError('Photon 交付要求唯一 macOS App')
+        module = apps[0] / 'Contents/Resources/Modules/Netdisk'
+    else:
+        module = output / 'Modules/Netdisk'
+    identity = source_identity(root, args, target_os, arch)
+    validate_module(module, root / 'nomad_desktop', target_os, arch, identity['environment'])
+    if json.loads((module / 'source-pin.json').read_text(encoding='utf-8')) != identity:
+        raise RuntimeError('Photon 交付与当前源码不一致，请重新 build')

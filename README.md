@@ -376,6 +376,22 @@ WebUI 依赖安装用 `npm ci`/`npm install`（有 lockfile 时优先 `ci`），
 `--ver` 在浏览器命令中表示消费的内核版本，可在没有 Chromium 源码时显式指定。
 默认 Release；`--variant debug` 可切换。默认构建 WebUI，`--no-web` 复用已有资源，资源缺失会报错。
 
+Windows/Linux x64 和 macOS ARM64 默认同时构建、打包 Photon 网盘。源码默认读取同级
+`photon-desktop` 的当前工作区，需使用实现浏览器嵌入认证的 `feature/embed-brower` 分支；
+也可通过 `--photon-source /path/to/photon-desktop` 指定独立工作区。需要 Node.js 22+、pnpm，
+以及 Photon 私有依赖的安装权限（沿用源码目录的 `.npmrc`，该文件不会进入交付包）。
+Windows 还需 Visual C++ 构建工具和 Python 以编译原生帧适配器；Node-API 头文件会自动缓存。
+构建在隔离目录生成 Photon 输出，不复用、覆盖源码目录已有的 `out/`；`--env test` 对应
+Photon SIT，`--env prod` 对应 Photon production，并核对浏览器与网盘的账号环境一致。
+交付包含 Electron、Photon ASAR、原生依赖、标签页适配器及播放器，Windows/Linux 放在
+`Modules/Netdisk`，macOS 放在 `.app/Contents/Resources/Modules/Netdisk` 并参与整包签名。
+`build-manifest.json` 记录 Photon 提交和源码摘要；单独 `package` 会再次核对组件及源码。
+`--no-web` 仅跳过 WebUI，不跳过网盘；如需纯浏览器包，显式使用 `--no-netdisk`。
+Linux 使用原生 Node-API 出帧桥、共享内存和 Unix socket，构建需要 C++20 编译器及 Node-API 头文件（如 libnode-dev，或设置 NODE_API_INCLUDE_DIR）。
+Electron/播放器的动态库优先从模块自身目录加载。其他未列出的架构保留纯浏览器打包行为。
+Linux 打包会在隔离副本重编译 SQLite，固定为 Electron 兼容的 Node-API 6，并执行真实加载校验。
+限制非特权 user namespace 的系统，可运行包内 `sudo ./install-linux-sandbox.sh`，同时配置浏览器与网盘各自的 sandbox helper。
+
 ```bash
 bash build.sh nomad_desktop all --os macos --arch arm64 --ver 154.0.8037.21 --zip
 bash build.sh nomad_desktop all --os linux --arch x64 --ver 154.0.8037.21 --delivery /path/to/kernel-delivery

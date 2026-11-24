@@ -32,7 +32,7 @@ class NomadTest(unittest.TestCase):
             setting = patch.object(module, name, value)
             setting.start()
             self.addCleanup(setting.stop)
-        self.args = build.build_parser().parse_args(['nomad_desktop', '--ver', VERSION, '--no-web'])
+        self.args = build.build_parser().parse_args(['nomad_desktop', '--ver', VERSION, '--no-web', '--no-netdisk'])
         self.args.dist_dir = self.root / 'dist'
 
     def quiet(self, fn, *args, **kwargs):
@@ -277,12 +277,17 @@ class NomadTest(unittest.TestCase):
                 for name in ('vcruntime140.dll',):
                     shutil.copy2(kernel / name, target / name)
         output = self.root / 'output'
+        photon = self.root / 'photon-module'
+        photon.mkdir()
+        (photon / 'module.json').write_text('{"id":"photon"}')
         with patch.object(nomad, 'prepare_dotnet', return_value='dotnet'), \
              patch.object(nomad, 'refresh_kernel_facade', return_value=facade), \
+             patch.object(nomad.netdisk, 'prepare', return_value=photon), \
              patch.object(nomad, 'inherit_published_permissions'), \
              patch.object(fetch, 'run', side_effect=fake_publish):
             self.quiet(nomad.desktop_build, self.root, self.args, 'win', 'x64', VERSION, output)
         self.assertEqual((output / 'NomadBrowser.exe').read_bytes(), b'managed publish fixture')
+        self.assertEqual((output / 'Modules/Netdisk/module.json').read_bytes(), (photon / 'module.json').read_bytes())
         self.assertEqual((output / 'arupa_kernel_host.exe').read_bytes(), native_binary)
         self.assertEqual((output / 'vcruntime140.dll').read_bytes(), b'CRT dependency')
         self.assertFalse((output / 'libEGL.dll').exists())
@@ -317,6 +322,7 @@ class NomadTest(unittest.TestCase):
 
     def test_pc_publish_uses_requested_rid_and_platform(self):
         fetch.DRY_RUN = True
+        self.args.no_netdisk = False
         for target_os in ('win', 'mac', 'linux'):
             self.pc_fixture(target_os)
             for arch in build.MATRIX[target_os]:
@@ -328,6 +334,8 @@ class NomadTest(unittest.TestCase):
                 self.assertIn(f'-p:Platform={arch}', main)
                 if target_os == 'mac':
                     self.assertIn('-p:MacConfiguration=Release', main)
+                    self.assertIn('-p:MakeDebugAppBundle=false', main)
+                    self.assertEqual(any(p.startswith('-p:NomadNetdiskModuleDirectory=') for p in main), arch == 'arm64')
                 if target_os == 'linux':
                     self.assertIn('-m:1', main)
                 else:

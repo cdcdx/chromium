@@ -46,6 +46,8 @@ def build_parser():
     p.add_argument("--env", choices=("test", "prod"), default="test",
                    help="浏览器后端环境：test 编译测试包（默认），prod 编译生产包；产物目录会加 -prod 后缀")
     p.add_argument("--no-web", action="store_true", help="PC 浏览器复用已有 WebUI 资源")
+    p.add_argument("--photon-source", type=Path, help="网盘源码目录；默认 photon-desktop（Windows/Linux x64、macOS ARM64）")
+    p.add_argument("--no-netdisk", action="store_true", help="显式构建不含网盘的浏览器；默认随包构建 Photon 网盘")
     p.add_argument("-y", "--yes", action="store_true", help="发现其它编译进程时自动关闭而不逐一确认")
     p.add_argument("--dotnet", help="PC 浏览器的 dotnet 可执行文件；默认 dotnet_path 配置或 PATH")
     p.add_argument("--nuget-config", type=Path, help="PC 构建使用的 NuGet 配置；默认 build/nuget.config（官方 v3 源）")

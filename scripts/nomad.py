@@ -23,6 +23,7 @@ import fetch as F
 import gen_arupa_desktop_abi
 import kernel_facade
 import kernel_oom_guard
+import netdisk
 import source_provenance
 import toolchains
 
@@ -403,27 +404,34 @@ LINUX_SANDBOX_INSTALLER = r"""#!/usr/bin/env bash
 set -euo pipefail
 
 APP_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
-HELPER="$APP_DIR/arupa-desktop/chrome-sandbox"
+HELPERS=("$APP_DIR/arupa-desktop/chrome-sandbox")
+if [ -d "$APP_DIR/Modules/Netdisk" ]; then
+  HELPERS+=("$APP_DIR/Modules/Netdisk/Electron/chrome-sandbox")
+fi
 
 if [ "${EUID}" -ne 0 ]; then
   echo "[ERROR] 需要 root 设置 SUID sandbox；请执行: sudo \"$0\"" >&2
   exit 1
 fi
-if [ ! -f "$HELPER" ] || [ ! -x "$HELPER" ]; then
-  echo "[ERROR] 找不到 Chromium sandbox helper: $HELPER" >&2
-  exit 1
-fi
+for HELPER in "${HELPERS[@]}"; do
+  if [ ! -f "$HELPER" ] || [ ! -x "$HELPER" ]; then
+    echo "[ERROR] 找不到 Chromium sandbox helper: $HELPER" >&2
+    exit 1
+  fi
+done
 
-chown root:root "$HELPER"
-chmod 4755 "$HELPER"
+for HELPER in "${HELPERS[@]}"; do
+  chown root:root "$HELPER"
+  chmod 4755 "$HELPER"
 
-owner="$(stat -c '%U:%G' "$HELPER")"
-mode="$(stat -c '%a' "$HELPER")"
-if [ "$owner" != "root:root" ] || [ "$mode" != "4755" ]; then
-  echo "[ERROR] sandbox helper 校验失败: owner=$owner mode=$mode" >&2
-  exit 1
-fi
-echo "Linux SUID sandbox 已启用: $HELPER ($owner $mode)"
+  owner="$(stat -c '%U:%G' "$HELPER")"
+  mode="$(stat -c '%a' "$HELPER")"
+  if [ "$owner" != "root:root" ] || [ "$mode" != "4755" ]; then
+    echo "[ERROR] sandbox helper 校验失败: owner=$owner mode=$mode" >&2
+    exit 1
+  fi
+  echo "Linux SUID sandbox 已启用: $HELPER ($owner $mode)"
+done
 """
 
 
@@ -874,10 +882,15 @@ def desktop_build(root, args, target_os, arch, version, output):
     #   编出 4KB 空程序集且退出码为 0 —— 已移除）。
     stage = output.parent / ('.' + output.name + '.publish') if F.DRY_RUN else Path(tempfile.mkdtemp(prefix='.publish-', dir=output.parent))
     try:
+        photon = netdisk.prepare(root, args, target_os, arch, stage)
         bundle_root = stage / 'bundles'
         publish_props = props + ([f'-p:MacDistRoot={bundle_root}',
                                   f'-p:LocalDebugOutputRoot={stage / "local"}',
+                                  '-p:MakeDebugAppBundle=false',
                                   f'-p:MacConfiguration={cfg}'] if target_os == 'mac' else [])
+        if photon and target_os == 'mac':
+            # StageNetdiskModule runs before bundle signing, including nested Electron apps.
+            publish_props += [f'-p:NomadNetdiskModuleDirectory={photon}']
         # Windows Debug 是日常联调产物，程序集数量多且 ABP/EF/Avalonia 冷启动会集中触发
         # 大量 JIT。发布 ReadyToRun 保留 Debug 配置与 PDB/诊断能力，只把热点 IL 预编译，
         # 避免用户先看到空壳后再等数秒容器扫描与首窗 XAML 编译。
@@ -959,6 +972,9 @@ def desktop_build(root, args, target_os, arch, version, output):
                     # Older browser branches publish independent UI/host runtimes.
                     # Deduplication saves disk space but is not a runtime dependency.
                     F.log('当前浏览器分支未提供运行库去重脚本，保留 UI/KernelHost 各自的运行库')
+        if photon and target_os in ('win', 'linux'):
+            shutil.copytree(photon, payload / 'Modules/Netdisk', symlinks=True)
+        netdisk.validate_payload(root, args, target_os, arch, payload)
         save_output(payload, output)
         # 输出已就位，stage 里的中间物（mac 的 payload/bundles/local）再无人引用：先掏成空壳，
         # 让收尾走轻量 rmtree。放在成功路径上而不是 finally：构建失败/被打断时不做这种
@@ -1081,7 +1097,8 @@ def desktop_provenance(root, args, target_os, arch, version):
     current['gnArgsSha256'] = kernel['source']['gnArgsSha256']
     # if current != kernel['source']:
     #     F.err('浏览器与内核交付源码基线不一致；请先以当前源码重建内核交付')
-    return {'source': current, 'kernelDelivery': kernel}
+    return {'source': current, 'kernelDelivery': kernel,
+            'netdisk': netdisk.source_identity(root, args, target_os, arch)}
 
 
 def delivery_base(identity):
@@ -1111,10 +1128,12 @@ def package(args, output, identity, *, source_root=None):
     if manifest['identity'] != identity:
         F.err(f'构建配置与打包请求不符: {output}')
     if identity.get('project') == 'nomad_desktop':
+        root = source_root if source_root is not None else output.parent.parent
         if manifest.get('provenance') != desktop_provenance(
-                source_root if source_root is not None else output.parent.parent,
+                root,
                 args, identity['os'], identity['arch'], identity['version']):
             F.err('浏览器构建后源码或内核交付已变化；请重新 build')
+        netdisk.validate_payload(root, args, identity['os'], identity['arch'], output)
     actual = {p.relative_to(output).as_posix(): digest(p) for p in output.rglob('*')
               if p.is_file() and p != stamp}
     if actual != manifest['files']:
