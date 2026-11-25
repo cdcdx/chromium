@@ -362,7 +362,11 @@ class NomadTest(unittest.TestCase):
         with patch.object(fetch, 'run') as run:
             self.quiet(nomad.desktop_build, self.root, self.args, 'win', 'x64', VERSION, self.root / 'out')
         commands = [list(map(str, call.args[0])) for call in run.call_args_list]
-        self.assertEqual(len(commands), 3)
+        # Browser + its apply worker; the independent website downloader is not
+        # part of an installed browser payload.
+        self.assertEqual(len(commands), 2)
+        self.assertFalse(any('NomadBrowser.Windows.Updater.csproj' in str(p)
+                             for command in commands for p in command))
         self.assertTrue(all('publish' in command for command in commands))
         for command in commands:
             self.assertIn(f'-p:RestoreConfigFile={self.args.nuget_config.resolve()}', command)

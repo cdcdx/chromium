@@ -43,7 +43,8 @@ class NetdiskTest(unittest.TestCase):
                         platform=platform, architecture=arch, environment=environment,
                         businessTokenMode='direct', accountApiOrigin='https://prod.invalid' if environment == 'production' else 'https://sit.invalid',
                         electron='Electron/electron', application='Photon/app.asar', workingDirectory='Photon',
-                        adapter='PhotonAdapter/bootstrap.mjs', playerIcon='Player/icon', playerExecutable='Player/player')
+                        adapter='PhotonAdapter/bootstrap.mjs', playerIcon='Player/icon', playerExecutable='Electron/electron',
+                        runtimeLayout='shared-electron-v1')
         for key in ('electron', 'application', 'adapter', 'playerIcon', 'playerExecutable'):
             self.write(str(module.relative_to(self.root) / metadata[key]))
         self.write(str(module.relative_to(self.root) / 'PhotonAdapter/raw-frames.node'))

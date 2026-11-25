@@ -173,6 +173,8 @@ def validate_module(module, browser, target_os, arch, environment):
             metadata.get('platform') != platform or metadata.get('architecture') != arch or
             metadata.get('environment') != environment or metadata.get('businessTokenMode') != 'direct'):
         raise RuntimeError('Photon 模块平台、架构、环境或认证协议不匹配')
+    if metadata.get('runtimeLayout') != 'shared-electron-v1' or metadata.get('playerExecutable') != metadata.get('electron'):
+        raise RuntimeError('Photon 网盘和播放器必须共用同一 Electron 运行时')
     config = ET.parse(browser / 'Config/RemoteEnvironments.props')
     expected = next((e.text.strip() for e in config.iter()
                      if e.tag == ('NomadProductionDomain' if environment == 'production' else 'NomadTestDomain')), None)

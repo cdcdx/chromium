@@ -389,6 +389,8 @@ Photon SIT，`--env prod` 对应 Photon production，并核对浏览器与网盘
 `--no-web` 仅跳过 WebUI，不跳过网盘；如需纯浏览器包，显式使用 `--no-netdisk`。
 Linux 使用原生 Node-API 出帧桥、共享内存和 Unix socket，构建需要 C++20 编译器及 Node-API 头文件（如 libnode-dev，或设置 NODE_API_INCLUDE_DIR）。
 Electron/播放器的动态库优先从模块自身目录加载。其他未列出的架构保留纯浏览器打包行为。
+网盘与播放器使用同一份 Electron 可执行文件，播放器保持独立进程，并通过运行时参数设置名称、图标和窗口身份。
+Windows Release 会将 PDB 移出安装目录，打包时另产 `<交付名>.symbols.zip`，其中清单记录符号及匹配二进制的摘要；Debug 包保留原有符号布局。
 Linux 打包会在隔离副本重编译 SQLite，固定为 Electron 兼容的 Node-API 6，并执行真实加载校验。
 限制非特权 user namespace 的系统，可运行包内 `sudo ./install-linux-sandbox.sh`，同时配置浏览器与网盘各自的 sandbox helper。
 
