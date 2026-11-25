@@ -8,6 +8,16 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import release_symbols as symbols
 
 class ReleaseSymbolsTests(unittest.TestCase):
+ def test_native_symbols_bind_to_the_final_signed_image(self):
+  with tempfile.TemporaryDirectory() as temp:
+   root=Path(temp);payload=root/'app';payload.mkdir();(payload/'kernel.so').write_bytes(b'stripped image')
+   source=root/'symbols';source.mkdir();(source/'kernel.so').write_bytes(b'original image with symbols')
+   (source/'native-symbols.json').write_text(json.dumps({'binary':'kernel.so','symbolFile':'kernel.so','originalSha256':symbols.digest(source/'kernel.so')}))
+   symbols.bind_native(payload,source)
+   symbols.archive(source,root/'symbols.zip',{'os':'linux'}, {'kernel.so':symbols.digest(payload/'kernel.so')},'build')
+   with zipfile.ZipFile(root/'symbols.zip') as z:self.assertEqual(z.read('kernel.so'),b'original image with symbols')
+   (source/'kernel.so').write_bytes(b'wrong')
+   with self.assertRaisesRegex(RuntimeError,'changed'):symbols.archive(source,root/'bad.zip',{}, {'kernel.so':symbols.digest(payload/'kernel.so')},'build')
  def test_symbols_leave_the_install_and_archive_matches_binary_and_symbol_bytes(self):
   with tempfile.TemporaryDirectory() as temp:
    root=Path(temp);payload=root/'app';payload.mkdir();(payload/'NomadBrowser.exe').write_bytes(b'app')

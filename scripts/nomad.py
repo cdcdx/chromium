@@ -883,12 +883,16 @@ def desktop_build(root, args, target_os, arch, version, output):
     #   编出 4KB 空程序集且退出码为 0 —— 已移除）。
     stage = output.parent / ('.' + output.name + '.publish') if F.DRY_RUN else Path(tempfile.mkdtemp(prefix='.publish-', dir=output.parent))
     try:
+        native_symbols = repo / 'Scripts/packaging/separate-native-symbols.py'
+        symbols = stage / 'symbols' if args.variant == 'release' else None
         photon = netdisk.prepare(root, args, target_os, arch, stage)
         bundle_root = stage / 'bundles'
         publish_props = props + ([f'-p:MacDistRoot={bundle_root}',
                                   f'-p:LocalDebugOutputRoot={stage / "local"}',
                                   '-p:MakeDebugAppBundle=false',
                                   f'-p:MacConfiguration={cfg}'] if target_os == 'mac' else [])
+        if symbols is not None and target_os == 'mac' and native_symbols.is_file():
+            publish_props += [f'-p:MacNativeSymbolsDirectory={symbols}']
         if photon and target_os == 'mac':
             # StageNetdiskModule runs before bundle signing, including nested Electron apps.
             publish_props += [f'-p:NomadNetdiskModuleDirectory={photon}']
@@ -985,12 +989,20 @@ def desktop_build(root, args, target_os, arch, version, output):
                        '--platform', target_os, '--configuration', cfg])
             else:
                 F.log('当前浏览器分支未提供 Release 资源裁剪脚本，保留原始资源')
-        symbols = None
         if target_os == 'win' and args.variant == 'release':
-            symbols = stage / 'symbols'
             summary = release_symbols.separate(payload, symbols)
             F.log(f'Windows Release 符号已分离: {len(summary["files"])} 个 PDB，'
                   f'{sum(item["bytes"] for item in summary["files"].values())} 字节')
+        elif symbols is not None and target_os in ('mac', 'linux') and native_symbols.is_file():
+            symbol_root = delivered if target_os == 'mac' else payload
+            if target_os == 'linux':
+                F.run([sys.executable, native_symbols, '--root', symbol_root,
+                       '--platform', target_os, '--destination', symbols])
+            F.run([sys.executable, native_symbols, '--root', symbol_root,
+                   '--platform', target_os, '--destination', symbols, '--verify'])
+            release_symbols.bind_native(payload, symbols, delivered.name if target_os == 'mac' else '')
+        else:
+            symbols = None
         netdisk.validate_payload(root, args, target_os, arch, payload)
         save_output(payload, output)
         if symbols is not None:
@@ -1196,7 +1208,7 @@ def package(args, output, identity, *, source_root=None):
                     raise
                 time.sleep(0.5 * (attempt + 1))
         inherit_published_permissions(final)
-        if identity['os'] == 'win' and identity['variant'] == 'release':
+        if identity['variant'] == 'release':
             symbols = release_symbols.directory(output)
             if symbols.is_dir():
                 release_symbols.archive(symbols, Path(str(final) + '.symbols.zip'),

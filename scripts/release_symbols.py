@@ -1,4 +1,4 @@
-"""Keep Windows Release PDBs in a matching diagnostics artifact, outside installs."""
+"""Keep Release diagnostics in a matching artifact, outside installs."""
 from __future__ import annotations
 
 import hashlib
@@ -42,6 +42,21 @@ def separate(payload, destination):
     return metadata
 
 
+def bind_native(payload, destination, prefix=''):
+    """Bind verified POSIX symbols to the final (possibly signed) image."""
+    native = json.loads((destination / 'native-symbols.json').read_text(encoding='utf-8'))
+    binary = '/'.join(part for part in (prefix, native['binary']) if part)
+    files = {p.relative_to(destination).as_posix(): {'sha256': digest(p), 'bytes': p.stat().st_size}
+             for p in destination.iterdir() if p.is_file()}
+    expected = {native['symbolFile'], 'native-symbols.json'}
+    if set(files) != expected or files[native['symbolFile']]['sha256'] != native['originalSha256']:
+        raise RuntimeError('Native symbols changed after separation')
+    metadata = {'schemaVersion': 1, 'kind': 'native', 'files': files,
+                'binaries': {binary: digest(payload / binary)}}
+    (destination / 'symbol-manifest.json').write_text(json.dumps(metadata, indent=2) + '\n', encoding='utf-8')
+    return metadata
+
+
 def archive(source, target, identity, payload_files, payload_manifest_hash):
     metadata = json.loads((source / 'symbol-manifest.json').read_text(encoding='utf-8'))
     for name, expected in metadata['binaries'].items():
@@ -49,7 +64,7 @@ def archive(source, target, identity, payload_files, payload_manifest_hash):
             raise RuntimeError('Release symbols belong to another browser build: ' + name)
     actual = {p.relative_to(source).as_posix(): {'sha256': digest(p), 'bytes': p.stat().st_size}
               for p in source.rglob('*') if p.is_file() and p.name != 'symbol-manifest.json'}
-    if actual != metadata['files'] or any(not n.lower().endswith('.pdb') for n in actual):
+    if actual != metadata['files'] or (metadata.get('kind') != 'native' and any(not n.lower().endswith('.pdb') for n in actual)):
         raise RuntimeError('Release symbols changed after build')
     if not actual:
         return
