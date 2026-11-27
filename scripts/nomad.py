@@ -1193,6 +1193,8 @@ def package(args, output, identity, *, source_root=None):
         if identity['os'] == 'mac':
             for app in stage.glob('*.app'):
                 F.run(['codesign', '--verify', '--deep', '--strict', app])
+                if identity.get('project') == 'nomad_desktop' and netdisk.enabled(args, 'mac', identity['arch']):
+                    netdisk.check_signed_mac_runtime(app, root / 'nomad_desktop', identity['arch'])
         (stage / 'SHA256SUMS.txt').write_text(
             ''.join(f'{hash_value}  {name}\n' for name, hash_value in sorted(actual.items())),
             encoding='utf-8')

@@ -335,7 +335,7 @@ class NomadTest(unittest.TestCase):
                 if target_os == 'mac':
                     self.assertIn('-p:MacConfiguration=Release', main)
                     self.assertIn('-p:MakeDebugAppBundle=false', main)
-                    self.assertEqual(any(p.startswith('-p:NomadNetdiskModuleDirectory=') for p in main), arch == 'arm64')
+                    self.assertTrue(any(p.startswith('-p:NomadNetdiskModuleDirectory=') for p in main))
                 if target_os == 'linux':
                     self.assertIn('-m:1', main)
                 else:

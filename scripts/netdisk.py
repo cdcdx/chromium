@@ -13,7 +13,7 @@ import fetch as F
 from apple_tools import xcode_directory
 
 
-SUPPORTED = {('win', 'x64'), ('mac', 'arm64'), ('linux', 'x64')}
+SUPPORTED = {('win', 'x64'), ('mac', 'arm64'), ('mac', 'x64'), ('linux', 'x64')}
 EXCLUDED_SOURCE = {'.npmrc'}
 
 
@@ -105,6 +105,22 @@ def prepare_native_tools(node, target_os, root, cwd, env):
     env['NODE_API_INCLUDE_DIR'] = str(cache / info['version'] / 'include/node')
 
 
+def reusable_mac_dependencies(source, arch):
+    modules = source / 'node_modules'
+    lock = modules / '.pnpm/lock.yaml'
+    if not lock.is_file() or lock.read_bytes() != (source / 'pnpm-lock.yaml').read_bytes():
+        return False
+    expected = 'x86_64' if arch == 'x64' else 'arm64'
+    for relative in ('electron/dist/Electron.app/Contents/MacOS/Electron', 'sqlite3/build/Release/node_sqlite3.node'):
+        binary = modules / relative
+        if not binary.is_file():
+            return False
+        info = subprocess.run(['lipo', '-archs', str(binary)], capture_output=True, text=True)
+        if info.returncode or expected not in info.stdout.split():
+            return False
+    return True
+
+
 def prepare(root, args, target_os, arch, scratch):
     if not enabled(args, target_os, arch):
         if not getattr(args, 'no_netdisk', False):
@@ -123,6 +139,10 @@ def prepare(root, args, target_os, arch, scratch):
     check = subprocess.run([node, '-e', "if(typeof require('node:util').parseEnv!=='function')process.exit(1)"], capture_output=True)
     if check.returncode:
         raise RuntimeError('Photon 构建需要支持 node:util.parseEnv 的 Node.js，请使用 Node.js 22+')
+    if target_os == 'mac':
+        host = subprocess.check_output([node, '-p', 'process.platform + "/" + process.arch'], text=True).strip()
+        if host != 'darwin/' + arch:
+            raise RuntimeError(f'Photon 构建和运行校验需要 darwin/{arch} Node.js，当前为 {host}')
     snapshot = scratch / 'photon-source'
     snapshot.mkdir(parents=True)
     for name in source_files(source):
@@ -133,7 +153,12 @@ def prepare(root, args, target_os, arch, scratch):
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(original, destination)
     env = child_environment(source, scratch, identity)
-    if (source / 'node_modules/electron/package.json').is_file():
+    if target_os == 'mac':
+        env.update(npm_config_arch=arch, npm_config_platform='darwin')
+    if target_os == 'mac' and reusable_mac_dependencies(source, arch):
+        run(['cp', '-cRP', source / 'node_modules', snapshot / 'node_modules'], snapshot, env,
+            f'复制锁文件及架构匹配的 Photon macOS {arch} 依赖到暂存目录')
+    elif target_os != 'mac' and (source / 'node_modules/electron/package.json').is_file():
         run([node, '-e', "require('node:fs').symlinkSync(process.argv[1],process.argv[2],process.platform==='win32'?'junction':'dir')",
              source / 'node_modules', snapshot / 'node_modules'], snapshot, env, '复用已安装的 Photon 依赖（不改写原构建输出）')
     else:
@@ -192,6 +217,8 @@ def validate_module(module, browser, target_os, arch, environment):
     components = json.loads((module / 'runtime-components.json').read_text(encoding='utf-8'))
     if not components.get('dependencyCheck') or components.get('runtimeValidation') != 'passed':
         raise RuntimeError('Photon 原生运行依赖尚未通过目标平台验证')
+    if target_os == 'mac' and components.get('nativeFrameValidation') != 'passed':
+        raise RuntimeError('Photon 原生帧适配器尚未通过随包 Electron 运行验证')
     if any(p.name.lower() in ['.npmrc', '.env', '.env.local'] for p in module.rglob('*') if p.is_file()):
         raise RuntimeError('Photon 交付目录混入构建凭据文件')
     return metadata
@@ -211,3 +238,17 @@ def validate_payload(root, args, target_os, arch, output):
     validate_module(module, root / 'nomad_desktop', target_os, arch, identity['environment'])
     if json.loads((module / 'source-pin.json').read_text(encoding='utf-8')) != identity:
         raise RuntimeError('Photon 交付与当前源码不一致，请重新 build')
+
+
+def check_signed_mac_runtime(app, browser, arch):
+    module = app / 'Contents/Resources/Modules/Netdisk'
+    metadata = json.loads((module / 'module.json').read_text(encoding='utf-8'))
+    env = {key: os.environ[key] for key in ('PATH', 'LANG', 'TMPDIR') if key in os.environ}
+    env['ELECTRON_RUN_AS_NODE'] = '1'
+    probe = subprocess.run([str(module / metadata['electron']),
+                            str(browser / 'NomadBrowser.Avalonia/UpdateHealth/NetdiskHealthProbe.cjs'),
+                            str(module / metadata['application']), str(module / 'PhotonAdapter/raw-frames.node')],
+                           cwd=module / metadata['workingDirectory'], env=env, capture_output=True, text=True, timeout=60)
+    if probe.returncode or probe.stdout.strip() != 'nomad-netdisk-component-health:ok':
+        raise RuntimeError(f'签名后的 Photon {arch} 未通过 SQLite 和原生帧健康检查（exit {probe.returncode}）')
+    F.log(f'签名后的 Photon 组件健康检查通过 (darwin/{arch})')

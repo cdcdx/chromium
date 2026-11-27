@@ -376,11 +376,12 @@ WebUI 依赖安装用 `npm ci`/`npm install`（有 lockfile 时优先 `ci`），
 `--ver` 在浏览器命令中表示消费的内核版本，可在没有 Chromium 源码时显式指定。
 默认 Release；`--variant debug` 可切换。默认构建 WebUI，`--no-web` 复用已有资源，资源缺失会报错。
 
-Windows/Linux x64 和 macOS ARM64 默认同时构建、打包 Photon 网盘。源码默认读取同级
+Windows/Linux x64 和 macOS ARM64/x64 默认同时构建、打包 Photon 网盘。源码默认读取同级
 `photon-desktop` 的当前工作区，需使用实现浏览器嵌入认证的 `feature/embed-brower` 分支；
 也可通过 `--photon-source /path/to/photon-desktop` 指定独立工作区。需要 Node.js 22+、pnpm，
 以及 Photon 私有依赖的安装权限（沿用源码目录的 `.npmrc`，该文件不会进入交付包）。
 Windows 还需 Visual C++ 构建工具和 Python 以编译原生帧适配器；Node-API 头文件会自动缓存。
+macOS 需要目标架构的 Node.js 和 Node-API 头文件，以及 Xcode。打包会实际启动随包 Electron，检查 SQLite 和原生帧适配器。
 构建在隔离目录生成 Photon 输出，不复用、覆盖源码目录已有的 `out/`；`--env test` 对应
 Photon SIT，`--env prod` 对应 Photon production，并核对浏览器与网盘的账号环境一致。
 交付包含 Electron、Photon ASAR、原生依赖、标签页适配器及播放器，Windows/Linux 放在
