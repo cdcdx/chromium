@@ -104,10 +104,11 @@ def selector(file_value, num):
 
 
 def select_archive(dist_dir, prefix, requested=None):
-    """选交付包：显式路径 > 交付序号 > 体积最大的 zip。
+    """选交付包：显式路径 > 交付序号 > 同身份前缀下序号最大的 zip。
 
-    默认口径是「最大的压缩包」；同体积时取序号更大的那份。命中不了同身份前缀时
-    退回 dist/ 下体积最大的 zip，并明确提示（避免静默推错东西）。"""
+    同一版本反复出包时序号递增，序号大的才是最新产物；体积随内容浮动，
+    不能作为「最新」的判据（曾因此把 88 当新包推上去）。
+    命中不了同身份前缀时退回 dist/ 下体积最大的 zip，并明确提示（避免静默推错东西）。"""
     if isinstance(requested, Path):
         path = requested if requested.is_absolute() else Path.cwd() / requested
         if not path.is_file():
@@ -124,10 +125,11 @@ def select_archive(dist_dir, prefix, requested=None):
     matching = [p for p in everything if p.name.startswith(prefix)]
     if not matching and everything:
         F.log(f"注意: {dist_dir} 下没有 {prefix}<n>.zip，改用体积最大的 zip")
-    pool = matching or everything
-    if not pool:
+    if matching:
+        return max(matching, key=lambda item: _trailing_number(item.name))
+    if not everything:
         F.err(f"{dist_dir} 下没有任何 .zip；请先执行 package（需带 --zip）")
-    return max(pool, key=lambda item: (item.stat().st_size, _trailing_number(item.name)))
+    return max(everything, key=lambda item: (item.stat().st_size, _trailing_number(item.name)))
 
 
 def _trailing_number(name):
