@@ -24,6 +24,7 @@ import gen_arupa_desktop_abi
 import kernel_facade
 import kernel_oom_guard
 import netdisk
+import release_symbols
 import source_provenance
 import toolchains
 
@@ -882,12 +883,16 @@ def desktop_build(root, args, target_os, arch, version, output):
     #   编出 4KB 空程序集且退出码为 0 —— 已移除）。
     stage = output.parent / ('.' + output.name + '.publish') if F.DRY_RUN else Path(tempfile.mkdtemp(prefix='.publish-', dir=output.parent))
     try:
+        native_symbols = repo / 'Scripts/packaging/separate-native-symbols.py'
+        symbols = stage / 'symbols' if args.variant == 'release' else None
         photon = netdisk.prepare(root, args, target_os, arch, stage)
         bundle_root = stage / 'bundles'
         publish_props = props + ([f'-p:MacDistRoot={bundle_root}',
                                   f'-p:LocalDebugOutputRoot={stage / "local"}',
                                   '-p:MakeDebugAppBundle=false',
                                   f'-p:MacConfiguration={cfg}'] if target_os == 'mac' else [])
+        if symbols is not None and target_os == 'mac' and native_symbols.is_file():
+            publish_props += [f'-p:MacNativeSymbolsDirectory={symbols}']
         if photon and target_os == 'mac':
             # StageNetdiskModule runs before bundle signing, including nested Electron apps.
             publish_props += [f'-p:NomadNetdiskModuleDirectory={photon}']
@@ -908,7 +913,9 @@ def desktop_build(root, args, target_os, arch, version, output):
         F.run([dotnet, 'publish', project, '-c', cfg, '-r', rid, '--self-contained', 'true',
                '-o', stage / 'payload', *publish_scheduler, *publish_props], repo)
         if target_os == 'win':
-            for folder, subdir in (('NomadBrowser.Updater', ''), ('NomadBrowser.Windows.Updater', 'Helpers/WindowsUpdater')):
+            # The website bootstrap downloader is distributed separately. The
+            # browser invokes NomadBrowser.Updater (AppUpdateExecutables.Resolve).
+            for folder, subdir in (('NomadBrowser.Updater', ''),):
                 updater = repo / folder / (folder + '.csproj')
                 if not updater.is_file():
                     F.err(f'缺少更新器工程: {updater}')
@@ -967,15 +974,39 @@ def desktop_build(root, args, target_os, arch, version, output):
                 deduplicate = repo / 'Scripts/packaging/deduplicate-managed-runtime.py'
                 if deduplicate.is_file():
                     F.run([sys.executable, deduplicate, '--root', payload,
-                           '--ui', payload, '--host', payload / 'arupa-desktop'])
+                           '--ui', payload, '--host', payload / 'arupa-desktop',
+                           *(['--include-native-runtime'] if cfg == 'Release' else [])])
                 else:
                     # Older browser branches publish independent UI/host runtimes.
                     # Deduplication saves disk space but is not a runtime dependency.
                     F.log('当前浏览器分支未提供运行库去重脚本，保留 UI/KernelHost 各自的运行库')
         if photon and target_os in ('win', 'linux'):
             shutil.copytree(photon, payload / 'Modules/Netdisk', symlinks=True)
+        if target_os != 'mac':
+            trim = repo / 'Scripts/packaging/trim-release-payload.py'
+            if trim.is_file():
+                F.run([sys.executable, trim, '--root', payload,
+                       '--platform', target_os, '--configuration', cfg])
+            else:
+                F.log('当前浏览器分支未提供 Release 资源裁剪脚本，保留原始资源')
+        if target_os == 'win' and args.variant == 'release':
+            summary = release_symbols.separate(payload, symbols)
+            F.log(f'Windows Release 符号已分离: {len(summary["files"])} 个 PDB，'
+                  f'{sum(item["bytes"] for item in summary["files"].values())} 字节')
+        elif symbols is not None and target_os in ('mac', 'linux') and native_symbols.is_file():
+            symbol_root = delivered if target_os == 'mac' else payload
+            if target_os == 'linux':
+                F.run([sys.executable, native_symbols, '--root', symbol_root,
+                       '--platform', target_os, '--destination', symbols])
+            F.run([sys.executable, native_symbols, '--root', symbol_root,
+                   '--platform', target_os, '--destination', symbols, '--verify'])
+            release_symbols.bind_native(payload, symbols, delivered.name if target_os == 'mac' else '')
+        else:
+            symbols = None
         netdisk.validate_payload(root, args, target_os, arch, payload)
         save_output(payload, output)
+        if symbols is not None:
+            save_output(symbols, release_symbols.directory(output))
         # 输出已就位，stage 里的中间物（mac 的 payload/bundles/local）再无人引用：先掏成空壳，
         # 让收尾走轻量 rmtree。放在成功路径上而不是 finally：构建失败/被打断时不做这种
         # 同步大目录回收（子进程可能还在写），交给下面的搁置 + 下次构建开始时回收。
@@ -1177,6 +1208,11 @@ def package(args, output, identity, *, source_root=None):
                     raise
                 time.sleep(0.5 * (attempt + 1))
         inherit_published_permissions(final)
+        if identity['variant'] == 'release':
+            symbols = release_symbols.directory(output)
+            if symbols.is_dir():
+                release_symbols.archive(symbols, Path(str(final) + '.symbols.zip'),
+                                        identity, actual, digest(stamp))
         if args.zip:
             archive_path = Path(str(final) + '.zip')
             try:

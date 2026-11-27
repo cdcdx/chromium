@@ -114,7 +114,7 @@ def prune(destination, prefix, keep, created=None):
     # 本次刚产出的那份已占一个名额，剩下的按序号从大到小留 keep-1 份。
     for stale in [n for n in superseded if n != created][keep - 1:]:
         base = destination / f'{prefix}{stale}'
-        for path in (base, Path(str(base) + '.zip')):
+        for path in (base, Path(str(base) + '.zip'), Path(str(base) + '.symbols.zip')):
             if not path.exists() and not path.is_symlink():
                 continue
             if remove_path(path):
