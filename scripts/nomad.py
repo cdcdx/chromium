@@ -29,6 +29,36 @@ import source_provenance
 import toolchains
 
 
+def mac_sdk_root(developer_dir=None):
+    """取与当前 Xcode 工具链配套的 macOS SDK 路径。
+
+    机器上同时装了版本更高的 Command Line Tools 时，clang 默认会把 -isysroot 解析到
+    CommandLineTools/SDKs/MacOSX.sdk（例如 MacOSX 27），而 Xcode 自带的 ld/tapi 读不懂
+    新 SDK 的 tbd，AOT 链接会报 “tapi error: malformed file / unknown architecture”。
+    所以优先用 developer dir 下的 SDK，退回到 xcrun 的 macosx SDK。
+    """
+    roots = []
+    if developer_dir:
+        roots.append(Path(developer_dir))
+    try:
+        selected = subprocess.run(['xcode-select', '-p'], capture_output=True,
+                                  text=True, check=False).stdout.strip()
+        if selected:
+            roots.append(Path(selected))
+    except OSError:
+        pass
+    for root in roots:
+        sdk = root / 'Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk'
+        if sdk.is_dir():
+            return str(sdk)
+    try:
+        sdk = subprocess.run(['xcrun', '--sdk', 'macosx', '--show-sdk-path'],
+                             capture_output=True, text=True, check=False).stdout.strip()
+    except OSError:
+        return None
+    return sdk if sdk and Path(sdk).is_dir() else None
+
+
 def prepare_dotnet(args, repo, project=None):
     executable = args.dotnet or toolchains.dotnet_executable(F.load_config())
     executable = os.path.expanduser(executable)
@@ -818,6 +848,21 @@ def desktop_build(root, args, target_os, arch, version, output):
     if target_os == 'linux' and arch == 'x86':
         F.log('Linux x86 发布要求项目提供 linux-x86 运行时及原生依赖；官方 .NET SDK 无法保证支持')
     cfg = args.variant.capitalize()
+    if target_os == 'mac':
+        # 必须在第一个 dotnet 进程启动前写好：MSBuild 服务器会沿用首次启动时的环境，
+        # 之后再改 os.environ 只会影响 MSBuild 自己，不会传给 Exec 派生的子编译。
+        developer_dir = os.environ.get('DEVELOPER_DIR') or F.cget(F.load_config(), 'chromium_developer_dir')
+        if developer_dir:
+            os.environ['DEVELOPER_DIR'] = developer_dir
+        # Apple 的 /usr/bin/python3 桩会把 SDKROOT 设成 CommandLineTools 下的默认 SDK（可能是
+        # 比 Xcode 更新的 MacOSX 27）。AOT（Updater/伴随进程）的链接用 PATH 里的 clang，
+        # 继承这个 SDK 后 Xcode 自带的 ld/tapi 读不懂新 SDK 的 tbd，报
+        # “tapi error: malformed file / unknown architecture”。这里一律覆盖成工具链自带 SDK。
+        sdk = mac_sdk_root(developer_dir)
+        if sdk:
+            os.environ['SDKROOT'] = sdk
+        os.environ.setdefault('MSBUILDDISABLENODEREUSE', '1')
+        os.environ.setdefault('DOTNET_CLI_USE_MSBUILD_SERVER', '0')
     if target_os == 'linux':
         # .NET 10/Roslyn 在连续 publish 后复用旧 MSBuild 节点，偶发在写 PE 元数据时
         # 触发 AccessViolationException。Linux 发布包含主程序和独立 KernelHost 两次
@@ -840,9 +885,6 @@ def desktop_build(root, args, target_os, arch, version, output):
             props += [f'-p:MacCodeSignIdentity={identity}']
         else:
             props += ['-p:MacAllowAdHocSigning=true']
-        developer_dir = F.cget(F.load_config(), 'chromium_developer_dir')
-        if developer_dir:
-            os.environ['DEVELOPER_DIR'] = developer_dir
         # Validate the immutable delivery contract before trying to copy or
         # rebuild its managed facade. An incomplete delivery must fail at the
         # contract gate, not later as an incidental missing-directory error.
