@@ -56,6 +56,7 @@
 #   2. kernel/<arch>/ 平铺，不要再套 gen/ 之类的层级；外层目录名是 cpu（arm64/x64），
 #      aar 内部必须是 Android ABI（arm64-v8a/x86_64）—— 打包后会核对，对不上直接失败。
 #   3. arupa-kernel.aar 与 pak / icudtl / snapshot / resources.apk 版本锁死、同进同出。
+#      交付包不携带调试符号；lib.unstripped、.debug 和链接 map 留在编译目录。
 #   4. 主 pak = out/content_shell.pak —— build_arupa.sh 的 android 默认目标已挂
 #      content/shell:pak，正常编完就有。若 out 里没有（例如只编了 aar），先补跑
 #      third_party/ninja/ninja -C out/<out> content/shell:pak，或用 --pak 指定。
@@ -315,6 +316,8 @@ if not any(n.startswith(want) for n in so):
 print(f'  aar jni/{abi}/ ✓')
 PY
 
+  # 只交付 AAR 内已剥离的运行库，不将独立调试符号复制到交付目录。
+
   PAK_SRC="${PAK_SRC_SAVED}"   # 下一个架构重新解析（各架构的 pak 可能不同）
 done
 
@@ -399,6 +402,7 @@ log "SHA256SUMS.txt（$(grep -c . "${DIST}/SHA256SUMS.txt") 行）"
   echo "| 交付 id | \`${DELIVERY_ID}\` |"
   echo "| 版本 | \`${VER}\` |"
   echo "| 架构 | $(IFS=, ; echo "${ARCHS[*]}") |"
+  echo "| 调试符号 | 不随交付包提供 |"
   echo "| 打包时间 | $(date '+%Y-%m-%d %H:%M:%S') |"
   echo
   echo "## 交付件 sha256"

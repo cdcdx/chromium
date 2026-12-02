@@ -16,6 +16,7 @@ bash build.sh arupa_android package --zip
 # echo "\n\n\n ====> publish arupa kernel"
 # bash build.sh arupa_android publish
 
+
 echo "\n\n\n ====> migrate"
 bash scripts/migrate.sh
 
