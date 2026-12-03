@@ -938,10 +938,9 @@ def desktop_build(root, args, target_os, arch, version, output):
         if photon and target_os == 'mac':
             # StageNetdiskModule runs before bundle signing, including nested Electron apps.
             publish_props += [f'-p:NomadNetdiskModuleDirectory={photon}']
-        # Windows Debug 是日常联调产物，程序集数量多且 ABP/EF/Avalonia 冷启动会集中触发
-        # 大量 JIT。发布 ReadyToRun 保留 Debug 配置与 PDB/诊断能力，只把热点 IL 预编译，
-        # 避免用户先看到空壳后再等数秒容器扫描与首窗 XAML 编译。
-        if target_os == 'win' and args.variant == 'debug':
+        # Precompile the managed Windows startup paths in both configurations.
+        # The Release payload also goes through Avalonia layout and ABP on first launch.
+        if target_os == 'win':
             publish_props += ['-p:PublishReadyToRun=true']
         publish_scheduler = []
         if target_os == 'linux':
@@ -1002,6 +1001,13 @@ def desktop_build(root, args, target_os, arch, version, output):
                 shutil.copytree(resource, payload / 'Resources', dirs_exist_ok=True)
             if not (payload / 'Resources/index.html').is_file():
                 F.err('发布缺少 WebUI Resources/index.html')
+            if target_os == 'win':
+                template_tool = repo / 'tools/NomadBrowser.StartupTemplate/NomadBrowser.StartupTemplate.csproj'
+                if template_tool.is_file():
+                    template_stage = stage / 'startup-template'
+                    F.run_quiet([dotnet, 'run', '--project', template_tool, '-c', cfg, *restore_props,
+                                 '--', template_stage], repo, '生成启动数据库模板')
+                    copy_payload_tree(template_stage, payload / 'Resources' / 'Startup', target_os)
             if target_os == 'linux':
                 launcher = payload / 'run.sh'
                 launcher.write_text(
