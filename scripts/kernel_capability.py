@@ -163,6 +163,120 @@ REQUIRED_CONSUMER_KEEP = (
     "-keep class J.N { *; }",
 )
 
+# Java ABI features are separate from extension API availability. Check actual
+# method_info entries, rather than constant-pool strings that may be references.
+OIDC_GUEST_LOGIN_V1 = {
+    "reserveOidcGuestLoginV1": "(ILjava/lang/String;)Ljava/lang/String;",
+    "resumeOidcGuestLoginV1": "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z",
+    "cancelOidcGuestLoginV1": "(Ljava/lang/String;)V",
+}
+
+
+def class_public_static_methods(data: bytes, expected_class: str | None = None) -> set[tuple[str, str]]:
+    """Read JVM method descriptors without loading or executing an SDK class."""
+    import struct
+    position = 0
+
+    def take(size):
+        nonlocal position
+        end = position + size
+        if end > len(data):
+            raise ValueError("truncated class file")
+        value = data[position:end]
+        position = end
+        return value
+
+    def number(size):
+        return int.from_bytes(take(size), "big")
+
+    if number(4) != 0xCAFEBABE:
+        raise ValueError("invalid class magic")
+    take(4)  # minor/major
+    pool_count = number(2)
+    strings = {}
+    classes = {}
+    index = 1
+    sizes = {3:4, 4:4, 5:8, 6:8, 7:2, 8:2, 9:4, 10:4, 11:4,
+             12:4, 15:3, 16:2, 17:4, 18:4, 19:2, 20:2}
+    while index < pool_count:
+        tag = number(1)
+        if tag == 1:
+            strings[index] = take(number(2)).decode("utf-8", errors="replace")
+        elif tag == 7:
+            classes[index] = number(2)
+        elif tag in sizes:
+            take(sizes[tag])
+            if tag in (5, 6):
+                index += 1
+        else:
+            raise ValueError(f"unsupported constant-pool tag {tag}")
+        index += 1
+    flags, this_class, _ = struct.unpack(">HHH", take(6))
+    if not flags & 1:
+        raise ValueError("bridge class is not public")
+    if expected_class is not None and strings.get(classes.get(this_class)) != expected_class:
+        raise ValueError("bridge class name does not match its archive path")
+    take(2 * number(2))  # interfaces
+
+    def attributes():
+        for _ in range(number(2)):
+            take(2)
+            take(number(4))
+
+    for _ in range(number(2)):  # fields
+        take(6)
+        attributes()
+    methods = set()
+    for _ in range(number(2)):
+        flags, name, descriptor = struct.unpack(">HHH", take(6))
+        if name not in strings or descriptor not in strings:
+            raise ValueError("invalid method name or descriptor index")
+        if flags & 0x0009 == 0x0009:
+            methods.add((strings[name], strings[descriptor]))
+        attributes()
+    attributes()  # class attributes
+    if position != len(data):
+        raise ValueError("unexpected trailing class bytes")
+    return methods
+
+
+def kernel_oidc_guest_login_facts() -> dict:
+    java = _strip_comments(_read_source(JAVA_BRIDGE_FACADE))
+    signatures = {
+        "reserveOidcGuestLoginV1": r"public\s+static\s+String\s+reserveOidcGuestLoginV1\s*\(\s*int\s+\w+\s*,\s*String\s+\w+\s*\)",
+        "resumeOidcGuestLoginV1": r"public\s+static\s+boolean\s+resumeOidcGuestLoginV1\s*\(\s*String\s+\w+\s*,\s*String\s+\w+\s*,\s*String\s+\w+\s*,\s*String\s+\w+\s*\)",
+        "cancelOidcGuestLoginV1": r"public\s+static\s+void\s+cancelOidcGuestLoginV1\s*\(\s*String\s+\w+\s*\)",
+    }
+    present = {name: bool(re.search(pattern, java)) for name, pattern in signatures.items()}
+    if any(name in java for name in signatures) and not all(present.values()):
+        err("OIDC guest login V1 必须整体提供三个 public static 精确签名")
+    declared = all(present.values())
+    return {"version": 1, "declared": declared,
+            "class": "co.arupa.plugin.ArupaPluginBridge",
+            "methods": OIDC_GUEST_LOGIN_V1 if declared else {},
+            "note": "静态 Java ABI 声明；运行可用性需三方法整体探测与实际授权验收。"}
+
+
+def verify_aar_oidc_guest_login(aar_path: Path) -> dict:
+    import io
+    import zipfile
+    fact = kernel_oidc_guest_login_facts()
+    if not fact["declared"]:
+        return fact
+    try:
+        with zipfile.ZipFile(aar_path) as aar:
+            with zipfile.ZipFile(io.BytesIO(aar.read("classes.jar"))) as jar:
+                methods = class_public_static_methods(jar.read(
+                    "co/arupa/plugin/ArupaPluginBridge.class"),
+                    expected_class="co/arupa/plugin/ArupaPluginBridge")
+        missing = [name for name, descriptor in OIDC_GUEST_LOGIN_V1.items()
+                   if (name, descriptor) not in methods]
+        if missing:
+            err(f"{Path(aar_path).name} OIDC guest login V1 ABI 缺失或签名不符: " + ", ".join(missing))
+    except (KeyError, ValueError, zipfile.BadZipFile) as failure:
+        err(f"{Path(aar_path).name} OIDC bridge class 无法核验: {failure}")
+    return fact
+
 
 # ── 基础工具 ────────────────────────────────────────────────────────────────
 def _read_source(rel: Path) -> str:
@@ -1330,8 +1444,10 @@ def verify_aar_contract(aar_path: Path, expected: dict | None = None) -> dict:
         if got.get(key) != want.get(key):
             err(f"{aar_path.name} 内嵌契约与源码不同源: 字段 {key} 不一致 —— "
                 f"陈旧/混装的 AAR，拒绝交付。")
+    bridge = verify_aar_oidc_guest_login(aar_path)
     return {"aar": aar_path.name, "digest": got["contractDigest"],
-            "schema_version": got["schemaVersion"]}
+            "schema_version": got["schemaVersion"],
+            "oidc_guest_login_bridge": bridge}
 
 
 def verify_cross_abi_contract(aar_paths: list) -> dict:
@@ -2185,6 +2301,7 @@ def source_facts() -> dict:
 
 def verified_facts() -> dict:
     facts = source_facts()
+    facts["oidc_guest_login_bridge"] = kernel_oidc_guest_login_facts()
     verify_capability_claims(facts["routing"], facts["mv3_permissions"],
                              facts["netdisk_schemas"], facts["worker_window"],
                              facts["wake_outbox"], facts["java_facade"])
@@ -2255,6 +2372,7 @@ def capability_manifest_data(ver: str, n: int, locked: dict, abi: dict) -> dict:
         # chrome.storage.local/session/onChanged 的可核对事实（区语义/配额回报/
         # onChanged 真实性/内部键隔离）。
         "chrome_storage": kernel_storage_facts(),
+        "native_bridge_features": {"oidc_guest_login": kernel_oidc_guest_login_facts()},
         # Service worker：onStartup 每会话一次 / 注册失败有界自愈。
         "service_worker": kernel_sw_facts(),
         "runtime_facts": {

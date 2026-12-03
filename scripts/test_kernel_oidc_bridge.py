@@ -1,0 +1,92 @@
+"""Artifact ABI checks: references, wrong visibility and partial groups fail."""
+import struct
+import io
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+import kernel_capability as gate
+
+
+def class_fixture(methods, referenced=(), class_name='co/arupa/plugin/ArupaPluginBridge', class_flags=1):
+    strings = list(dict.fromkeys([value for row in methods for value in row[:2]] + list(referenced) + [class_name]))
+    pool = b''.join(b'\x01' + struct.pack('>H', len(s.encode())) + s.encode() for s in strings)
+    indices = {s:i+1 for i,s in enumerate(strings)}
+    pool += b'\x07' + struct.pack('>H', indices[class_name])
+    header = struct.pack('>IHHH', 0xCAFEBABE, 0, 52, len(strings)+2)
+    body = struct.pack('>HHHHH', class_flags, len(strings)+1, 0, 0, 0)  # class, interfaces, fields
+    body += struct.pack('>H', len(methods))
+    for name, descriptor, flags in methods:
+        body += struct.pack('>HHHH', flags, indices[name], indices[descriptor], 0)
+    return header + pool + body + b'\x00\x00'
+
+
+class BridgeAbiTest(unittest.TestCase):
+    def test_constant_pool_reference_is_not_an_export(self):
+        data = class_fixture([], gate.OIDC_GUEST_LOGIN_V1)
+        self.assertEqual(set(), gate.class_public_static_methods(data))
+
+    def test_public_static_exact_descriptors(self):
+        entries = [(n, d, 9) for n,d in gate.OIDC_GUEST_LOGIN_V1.items()]
+        self.assertEqual(set(gate.OIDC_GUEST_LOGIN_V1.items()),
+                         gate.class_public_static_methods(class_fixture(entries)))
+
+    def test_instance_or_private_method_is_not_an_export(self):
+        entries = [('publicInstance', '()V', 1), ('privateStatic', '()V', 10)]
+        self.assertEqual(set(), gate.class_public_static_methods(class_fixture(entries)))
+
+    def test_corrupt_class_fails(self):
+        for data in (b'', b'bad!', class_fixture([])[:-1]):
+            with self.assertRaises(ValueError):
+                gate.class_public_static_methods(data)
+
+    def test_partial_source_feature_is_rejected(self):
+        with patch.object(gate, '_read_source', return_value='public static String reserveOidcGuestLoginV1(int id, String login) {}'):
+            with self.assertRaises(SystemExit):
+                gate.kernel_oidc_guest_login_facts()
+
+    def test_comments_do_not_declare_feature(self):
+        source = '''/* public static String reserveOidcGuestLoginV1(int id, String login) {}
+        public static boolean resumeOidcGuestLoginV1(String ticket, String login, String scope, String epoch) {}
+        public static void cancelOidcGuestLoginV1(String ticket) {} */'''
+        with patch.object(gate, '_read_source', return_value=source):
+            self.assertFalse(gate.kernel_oidc_guest_login_facts()['declared'])
+
+    def test_class_identity_and_visibility(self):
+        for options in ({'class_name':'other/Bridge'}, {'class_flags':0}):
+            with self.assertRaises(ValueError):
+                gate.class_public_static_methods(class_fixture([], **options),
+                    expected_class='co/arupa/plugin/ArupaPluginBridge')
+
+    def test_archive_requires_complete_exact_method_abi(self):
+        complete = [(n,d,9) for n,d in gate.OIDC_GUEST_LOGIN_V1.items()]
+        wrong = [(n,'()V',9) for n,d in gate.OIDC_GUEST_LOGIN_V1.items()]
+        with tempfile.TemporaryDirectory() as directory:
+            for entries, accepted in [(complete,True),(complete[:-1],False),(wrong,False)]:
+                jar = io.BytesIO()
+                with zipfile.ZipFile(jar,'w') as archive:
+                    archive.writestr('co/arupa/plugin/ArupaPluginBridge.class',class_fixture(entries))
+                aar = Path(directory)/'test.aar'
+                with zipfile.ZipFile(aar,'w') as archive:
+                    archive.writestr('classes.jar',jar.getvalue())
+                with patch.object(gate,'kernel_oidc_guest_login_facts',return_value={'declared':True}):
+                    if accepted:
+                        self.assertTrue(gate.verify_aar_oidc_guest_login(aar)['declared'])
+                    else:
+                        with self.assertRaises(SystemExit):
+                            gate.verify_aar_oidc_guest_login(aar)
+
+    def test_feature_source_signatures_are_atomic(self):
+        source = '''public static String reserveOidcGuestLoginV1(int id, String login) {}
+        public static boolean resumeOidcGuestLoginV1(String ticket, String login, String scope, String epoch) {}
+        public static void cancelOidcGuestLoginV1(String ticket) {}'''
+        with patch.object(gate, '_read_source', return_value=source):
+            self.assertTrue(gate.kernel_oidc_guest_login_facts()['declared'])
+        with patch.object(gate, '_read_source', return_value='class OldBridge {}'):
+            self.assertFalse(gate.kernel_oidc_guest_login_facts()['declared'])
+
+
+if __name__ == '__main__':
+    unittest.main()
