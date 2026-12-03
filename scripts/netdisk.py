@@ -224,6 +224,17 @@ def validate_module(module, browser, target_os, arch, environment):
     return metadata
 
 
+def mac_module(app):
+    """定位 macOS App 内的网盘模块根。
+
+    签名会把 Contents/Resources/Modules/Netdisk 移进标准嵌套代码槽
+    Contents/PlugIns/NomadNetdisk.bundle/Contents/Resources；未经过签名的
+    旧布局仍保留在原路径。
+    """
+    provider = app / 'Contents/PlugIns/NomadNetdisk.bundle/Contents/Resources'
+    return provider if provider.is_dir() else app / 'Contents/Resources/Modules/Netdisk'
+
+
 def validate_payload(root, args, target_os, arch, output):
     if not enabled(args, target_os, arch):
         return
@@ -231,7 +242,7 @@ def validate_payload(root, args, target_os, arch, output):
         apps = list(output.glob('*.app'))
         if len(apps) != 1:
             raise RuntimeError('Photon 交付要求唯一 macOS App')
-        module = apps[0] / 'Contents/Resources/Modules/Netdisk'
+        module = mac_module(apps[0])
     else:
         module = output / 'Modules/Netdisk'
     identity = source_identity(root, args, target_os, arch)
@@ -241,7 +252,7 @@ def validate_payload(root, args, target_os, arch, output):
 
 
 def check_signed_mac_runtime(app, browser, arch):
-    module = app / 'Contents/Resources/Modules/Netdisk'
+    module = mac_module(app)
     metadata = json.loads((module / 'module.json').read_text(encoding='utf-8'))
     env = {key: os.environ[key] for key in ('PATH', 'LANG', 'TMPDIR') if key in os.environ}
     env['ELECTRON_RUN_AS_NODE'] = '1'
