@@ -17,8 +17,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -1253,6 +1255,23 @@ def _render_contract_java(doc: dict) -> str:
     )
 
 
+def _write_contract_file(path: Path, text: str) -> None:
+    """Preserve an unchanged input's mtime; atomically replace changed generated text."""
+    data = text.encode("utf-8")
+    if path.is_file() and path.read_bytes() == data:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temporary = Path(temporary)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            os.chmod(temporary, path.stat().st_mode & 0o777 if path.exists() else 0o644)
+            stream.write(data)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def write_contract(repo_root: Path) -> list:
     """把三份契约产物写到源码树（单一来源派生的提交产物）。"""
     doc = build_contract()
@@ -1262,8 +1281,7 @@ def write_contract(repo_root: Path) -> list:
     written = []
     for rel, text in arts:
         p = (repo_root / rel).resolve()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(text, encoding="utf-8")
+        _write_contract_file(p, text)
         written.append(p)
     log(f"  契约产物已写出: digest={doc['contractDigest'][:16]} epoch={doc['contractEpoch']} "
         f"schema=v{doc['schemaVersion']}")
@@ -2341,8 +2359,7 @@ def main() -> int:
                                   (CONTRACT_HEADER, _render_contract_header(doc)),
                                   (CONTRACT_JAVA, _render_contract_java(doc))):
                     p = root / rel
-                    p.parent.mkdir(parents=True, exist_ok=True)
-                    p.write_text(text, encoding="utf-8")
+                    _write_contract_file(p, text)
                 log(f"  契约产物已写出到 {root}: digest={doc['contractDigest'][:16]}")
             else:
                 write_contract(WORKSPACE_ROOT / "src")

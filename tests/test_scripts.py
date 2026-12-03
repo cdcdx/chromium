@@ -291,6 +291,49 @@ class WorkspaceTest(unittest.TestCase):
         self.assertIn('all', packages[0])
         self.assertTrue(all('chrome/browser/arupa_android/aar:arupa_kernel_aar' in cmd for cmd in builds))
 
+    def test_android_generates_shared_contract_before_first_abi_build(self):
+        for name in ('buildtools/linux64/gn', 'third_party/ninja/ninja'):
+            path = self.src / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        with patch.object(fetch, 'HOST_OS', 'linux'), patch.object(fetch, 'run') as run, \
+             patch.object(build.native_tools, 'kernel_check'), \
+             patch.object(build, '_confirm_abort_active_builds', return_value=True):
+            self.quiet(build.main, ['android', 'build', '--arch', 'all'])
+        commands = [list(map(str, call.args[0])) for call in run.call_args_list]
+        generations = [i for i, cmd in enumerate(commands)
+                       if any('kernel_capability.py' in item for item in cmd) and cmd[-2:] == ['contract', '--write']]
+        registry_checks = [i for i, cmd in enumerate(commands)
+                           if any('gen_arupa_plugin_registry.py' in item for item in cmd) and '--check' in cmd]
+        builds = [i for i, cmd in enumerate(commands) if '-C' in cmd]
+        self.assertEqual(len(generations), 1)
+        self.assertEqual(len(registry_checks), 1)
+        self.assertEqual(len(builds), 2)
+        self.assertLess(registry_checks[0], generations[0])
+        self.assertLess(generations[0], min(builds))
+
+    def test_android_package_only_never_rewrites_contract_to_match_old_aar(self):
+        with patch.object(fetch, 'run') as run:
+            self.quiet(build.main, ['android', 'package', '--arch', 'all', '--dry-run'])
+        commands = [list(map(str, call.args[0])) for call in run.call_args_list]
+        self.assertTrue(any(any('package-arupa_android.sh' in item for item in cmd) for cmd in commands))
+        self.assertFalse(any(any('kernel_capability.py' in item for item in cmd) for cmd in commands))
+        self.assertFalse(any(any('gen_arupa_plugin_registry.py' in item for item in cmd) for cmd in commands))
+
+    def test_declined_active_build_does_not_generate_android_contract(self):
+        for name in ('buildtools/linux64/gn', 'third_party/ninja/ninja'):
+            path = self.src / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        with patch.object(fetch, 'HOST_OS', 'linux'), patch.object(fetch, 'run') as run, \
+             patch.object(build, 'prepare_project'), patch.object(build.native_tools, 'kernel_check'), \
+             patch.object(build, '_confirm_abort_active_builds', return_value=False):
+            with self.assertRaisesRegex(RuntimeError, '检测到其它编译进程'):
+                self.quiet(build.main, ['android', 'build', '--arch', 'all'])
+        commands = [list(map(str, call.args[0])) for call in run.call_args_list]
+        self.assertFalse(any(any('kernel_capability.py' in item for item in cmd) for cmd in commands))
+        self.assertFalse(any('-C' in cmd for cmd in commands))
+
     def test_default_kernel_platform_and_architecture(self):
         for host, machine, expected in (('mac', 'arm64', 'arm64'), ('mac', 'x86_64', 'x64'),
                                         ('linux', 'aarch64', 'arm64'), ('win', 'AMD64', 'x64'),

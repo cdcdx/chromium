@@ -583,6 +583,13 @@ def main(argv=None):
         # 编译前检测是否已有其它编译进程，冲突时需用户确认（-y 自动通过）。
         if not (args.dry_run or _confirm_abort_active_builds(args, actions)):
             F.err("检测到其它编译进程且未获确认，中止本次构建；确认关闭后重新执行")
+        if project == "arupa_android":
+            # Registry/permission changes affect the JSON asset, native identity and
+            # Java identity together. Generate all three before either ABI starts;
+            # Ninja already tracks their consumers. Package-only deliberately does
+            # not rewrite sources and must still reject an old compiled AAR.
+            F.run([sys.executable, ROOT / "scripts/gen_arupa_plugin_registry.py", "--check"], ROOT)
+            F.run([sys.executable, ROOT / "scripts/kernel_capability.py", "contract", "--write"], ROOT)
         for cpu in arches:
             out = SRC / "out" / f"arupa-{target_os}-{cpu}-{version}{'-static' if args.link == 'static' else ''}"
             template = templates[cpu]
