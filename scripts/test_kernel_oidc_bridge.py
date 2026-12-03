@@ -24,6 +24,19 @@ def class_fixture(methods, referenced=(), class_name='co/arupa/plugin/ArupaPlugi
 
 
 class BridgeAbiTest(unittest.TestCase):
+    def test_product_manifest_fingerprints_the_selected_host_checkout(self):
+        source = next(p for p in gate.PRODUCT_CAPABILITY_CANDIDATES if p.is_file())
+        with tempfile.TemporaryDirectory() as directory:
+            selected = Path(directory) / source.name
+            selected.write_bytes(source.read_bytes())
+            overlay = Path(directory) / 'chrome/browser/arupa_android'
+            overlay.parent.mkdir(parents=True)
+            overlay.symlink_to(gate.WORKSPACE_ROOT / 'arupa_android', target_is_directory=True)
+            with patch.object(gate, 'SRC', Path(directory)), \
+                    patch.object(gate, 'PRODUCT_CAPABILITY_CANDIDATES', (selected,)):
+                facts = gate.capability_manifest_data('test', 1, {}, {'major': 1, 'minor': 24})['android_product_contract']
+            self.assertEqual(gate._sha256_file(selected), facts['source_sha256'])
+
     def test_constant_pool_reference_is_not_an_export(self):
         data = class_fixture([], gate.OIDC_GUEST_LOGIN_V1)
         self.assertEqual(set(), gate.class_public_static_methods(data))

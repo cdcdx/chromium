@@ -103,9 +103,12 @@ STORAGE_HOST = ROOT / "plugin/arupa_plugin_storage_host.cc"
 STORAGE_MOJOM = ROOT / "plugin/mojom/arupa_plugin_storage.mojom"
 STORAGE_IPC = ROOT / "plugin/arupa_ipc_message_sender.cc"
 ALARMS_SOURCE = ROOT / "plugin/arupa_alarms.cc"
+# An isolated host build must describe its actual checkout, rather than the
+# unrelated branch currently checked out in the default product directory.
+PRODUCT_ROOT = Path(os.environ.get(
+    "ARUPA_ANDROID_PRODUCT_ROOT", WORKSPACE_ROOT / "nomad_android")).resolve()
 PRODUCT_CAPABILITY_CANDIDATES = tuple(
-    WORKSPACE_ROOT / "nomad_android/app/src/main/java/"
-    "com/nomadbrowser/app/pluginruntime" / name
+    PRODUCT_ROOT / "app/src/main/java/com/nomadbrowser/app/pluginruntime" / name
     for name in (
         # +64 current branch: the declaration sent to the kernel at runtime.
         "ArupaHostCapabilities.kt",
@@ -1120,6 +1123,7 @@ def verify_current_android_product_contract() -> dict:
         err("management 正式内核成员缺路由（CAP-02）:\n  " +
             "\n  ".join(missing_kernel_management))
     return {"source": product_capabilities.name,
+            "source_sha256": _sha256_file(product_capabilities),
             "methods": len(methods), "events": len(events), "models": len(models),
             "formal_families_complete": complete_families,
             "formal_families_total": len(formal),
@@ -2373,6 +2377,7 @@ def capability_manifest_data(ver: str, n: int, locked: dict, abi: dict) -> dict:
         # onChanged 真实性/内部键隔离）。
         "chrome_storage": kernel_storage_facts(),
         "native_bridge_features": {"oidc_guest_login": kernel_oidc_guest_login_facts()},
+        "android_product_contract": verify_current_android_product_contract(),
         # Service worker：onStartup 每会话一次 / 注册失败有界自愈。
         "service_worker": kernel_sw_facts(),
         "runtime_facts": {
