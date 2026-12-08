@@ -284,7 +284,11 @@ KERNELHOST_PROJ = {
 }
 # 仅允许 Windows 独有的宿主编译源。技能实现与接口已改为三端共享（ArupaNativeSkills
 # 在 Linux 侧条件编译为空），不能再列入此表，否则会被从 Windows 集合里减掉而误报缺失。
-WINDOWS_KERNELHOST_EXTRA_SOURCES = ()
+WINDOWS_KERNELHOST_EXTRA_SOURCES = (
+    # 扩展事件监听清单只有 Windows 宿主走原生 P/Invoke 读取；共享调用点已用
+    # #if WINDOWS 限定，mac/linux 不参与编译。
+    'Windows/NomadBrowser.Windows.KernelHost/ArupaKernel.StartupListeners.cs',
+)
 
 
 def kernelhost_sources(project):
