@@ -8,7 +8,7 @@
 
 | 原有问题 | 当前实现 |
 |---|---|
-| 根 build 仍以 `kernel/browser/android` 调度旧 nomad 项目，与独立 Arupa 脚本并存 | 根入口统一调度两个 Arupa 内核（`arupa_desktop` / `arupa_android`）和两个 Nomad 浏览器（`nomad_desktop` / `nomad_android`）；内核打包实现在 `scripts/packaging/` |
+| 根 build 仍以 `kernel/browser/android` 调度旧 nomad 项目，与独立 Arupa 脚本并存 | 根入口统一调度两个 Arupa 内核（`arupa_desktop` / `arupa_android`）、两个 Nomad 浏览器（`nomad_desktop` / `nomad_android`）和独立 Panda 浏览器（`panda_android`）；内核打包实现在 `scripts/packaging/` |
 | fetch 默认未同步 DEPS，更新失败仍可能保留旧 HEAD 继续运行 | 默认同步源码、DEPS、hooks；命令失败立即退出，不报告成功 |
 | 内核、PC、Android 源码和版本混用 | 四个独立仓库分别配置 URL、tag/branch/commit |
 | Linux / Windows 缺少 ARM64 配置，桌面打包未接受 x86 | 每个系统一份 GN 配置，由 arch/link 生成参数；Windows / Linux 打包接受 x86 |
@@ -205,7 +205,7 @@ VS/SDK 版本解析使用当前 Chromium 的 `build/vs_toolchain.py`，不在外
 | `build.ps1` | `arupa_desktop` / `nomad_desktop` | win | x86 / x64 / arm64 |
 | `build.sh` | `arupa_desktop` / `nomad_desktop` | macos（别名 mac） | x64 / arm64 |
 | `build.sh` | `arupa_desktop` / `nomad_desktop` | linux | x86 / x64 / arm64 |
-| `build.sh` | `arupa_android` / `nomad_android` | android | x64 / arm64 |
+| `build.sh` | `arupa_android` / `nomad_android` / `panda_android` | android | x64 / arm64 |
 
 桌面目标在相应系统宿主构建，同系统内可选择不同 CPU。Android 在 Linux 宿主构建。
 `arupa_desktop` 省略 `--os` / `--arch` 时默认当前系统、当前芯片；
@@ -334,7 +334,7 @@ bash build.sh desktop publish --dry-run        # 只看计划，不联网
 
 ## 浏览器编译与打包
 
-先用 fetch 拉取对应浏览器源码。PC 需要项目要求的 .NET SDK、Node.js/npm，以及同系统、同架构、同 Chromium 版本的静态内核交付包。
+先准备对应浏览器源码目录。PC 需要项目要求的 .NET SDK、Node.js/npm，以及同系统、同架构、同 Chromium 版本的静态内核交付包。
 dotnet 选择顺序为 `--dotnet`、`dotnet_path` 配置（支持大写环境变量）、工作区 `.tools/dotnet`、PATH。
 PC 构建默认显式使用 `build/nuget.config` 的官方 NuGet v3 源，覆盖浏览器仓库和用户配置的源选择。
 Mac 浏览器在 WebUI 构建和 publish 前执行项目的 `ValidateArupaDelivery`，提前检查完整交付包。
@@ -367,6 +367,8 @@ WebUI 依赖安装用 `npm ci`/`npm install`（有 lockfile 时优先 `ci`），
 bash build.sh nomad_desktop all --os macos --arch arm64 --ver 154.0.8037.21 --zip
 bash build.sh nomad_desktop all --os linux --arch x64 --ver 154.0.8037.21 --delivery /path/to/kernel-delivery
 bash build.sh nomad_android all --arch all --ver 154.0.8037.21 --zip
+bash build.sh panda_android build package --os android --arch arm64
+bash build.sh panda_android build package --os android --arch x64 --variant debug --zip
 # 只打包此前成功生成且未经修改的浏览器产物。
 bash build.sh nomad_desktop package --os macos --arch arm64 --ver 154.0.8037.21 --zip
 ```
@@ -391,17 +393,32 @@ Linux x86 参数已接入，但微软提供的 Linux .NET 运行时不含 x86，
 普通官方 SDK 无法完成此目标；不能将参数支持视为已验证可交付。[官方运行时下载](https://dotnet.microsoft.com/en-us/download/dotnet/9.0)
 
 Android 需要事先准备 JDK、Android SDK，以及浏览器仓库的 Gradle wrapper。
+`nomad_android` 与 `panda_android` 分别使用同名目录下的源码、内核 AAR、运行时清单和签名配置；
+两者默认 `--os android --arch arm64`，也支持 `--arch x64` 或 `--arch all`。
 SDK 可通过 `--android-sdk`、`ANDROID_HOME` / `ANDROID_SDK_ROOT`（或 `.env` 的同名小写项）、
 浏览器仓库 `local.properties` 的 `sdk.dir` 指定。已有 `sdk.dir` 与指定路径冲突时停止并提示统一路径，不覆盖该文件。
 脚本预检查 SDK 的 platforms/build-tools 及 JDK 的 java/javac；具体 compileSdk、Build Tools、JDK 版本由项目 Gradle 配置约束。
 JDK 可通过 `JAVA_HOME`（或 `.env` 的 `java_home`）指定。单独 package 不要求这些工具；dry-run 不执行工具预检查。
-将对应 Arupa Android 内核交付件按浏览器协议接入 `app/libs/kernel/{arm64,x64}/arupa-kernel.aar`，
-如有 `tools/ci/runtime-manifest.json`，需同步其文件指纹。`--delivery` 仅用于 PC。
-脚本校验 AAR 中的目标 ABI，分别执行 `:app:clean :app:assembleRelease -PkernelAbi=<arch>`，
+Release 构建需要该浏览器根目录中的 `keystore.properties` 及其引用的已有发布密钥；
+脚本先检查配置存在，再调用 Gradle `:app:validateSigningRelease`，通过后才执行 clean/assemble 和版本领号。
+缺少配置会立即停止；需要测试包时显式添加 `--variant debug`。签名配置及密码不写入构建日志或交付包。
+根入口按 Android 工程独占构建/打包锁，防止两条命令互相 clean 或读取尚未完成的产物；
+同工程第二条命令会提示等待，Nomad 与 Panda 使用不同锁。直接运行 Gradle 时也应避免同工程并发构建。
+使用完整交付安装器同步 AAR、内核资源、`runtime-manifest.json` 和 `kernel-capability-manifest.json`，例如：
+
+```bash
+python3 scripts/packaging/install-arupa-android-delivery.py dist/arupa-android-154.0.8037.21-static-99 panda_android --arch all
+```
+
+AAR 和资源被浏览器仓库的 Git 忽略，仅同步源码或清单不会同步这些文件。
+指纹不匹配时，根入口会显示清单版本、预期及实际 SHA-256；若找到唯一匹配的本地交付，还会给出完整安装命令。
+应同步同一份完整 SDK；只修改清单指纹会掩盖资源混用。`--delivery` 仅用于 PC。
+脚本校验 AAR 中的目标 ABI，分别执行 `clean :app:assembleRelease -PkernelAbi=<arch>`，
 再校验 APK 仅包含所选 ABI；签名使用浏览器项目自身配置，不生成或替换签名密钥。
 
-浏览器构建产物位于 `out/nomad-<os>-<arch>-<version>-<variant>/`；
-交付位于 `dist/nomad-<os>-<arch>-<version>-<variant>-<n>/`（variant 为 release/debug，序号按该前缀各自递增），
+浏览器构建产物位于 `out/<product>-<os>-<arch>-<version>-<variant>/`；
+交付位于 `dist/<product>-<os>-<arch>-<version>-<variant>-<n>/`（variant 为 release/debug，序号按该前缀各自递增），
+其中 Nomad 的 product 为 `nomad`，独立 Panda 为 `panda`，构建目录、交付序号及旧包保留范围分别计算；
 包含构建清单及 SHA256SUMS。构建目录与交付目录同名（交付多一段序号），按同一个名字即可定位产物。
 `--arch all` 每个架构独立构建、独立打包。`--zip` 保留 macOS bundle 的符号链接。
 构建失败会使旧成功清单失效；单独 package 会核对配置和文件哈希，避免将旧产物或修改后的产物误打包。

@@ -23,6 +23,32 @@ def class_fixture(methods, referenced=(), class_name='co/arupa/plugin/ArupaPlugi
     return header + pool + body + b'\x00\x00'
 
 
+class NavigationAbiTest(unittest.TestCase):
+    def verify(self, entries, accepted, class_flags=0x0601):
+        name = 'co/arupa/kernel/ChromiumWebView$Client'
+        with tempfile.TemporaryDirectory() as directory:
+            jar = io.BytesIO()
+            with zipfile.ZipFile(jar, 'w') as archive:
+                archive.writestr(name+'.class', class_fixture(entries, class_name=name, class_flags=class_flags))
+            aar = Path(directory)/'navigation.aar'
+            with zipfile.ZipFile(aar, 'w') as archive:archive.writestr('classes.jar',jar.getvalue())
+            with patch.object(gate,'kernel_message_navigation_facts',return_value={'declared':True}):
+                if accepted:self.assertTrue(gate.verify_aar_message_navigation(aar)['declared'])
+                else:
+                    with self.assertRaises(SystemExit):gate.verify_aar_message_navigation(aar)
+
+    def entries(self, new_flags=1):
+        return [('onOpenOpenerlessNavigation',gate.NAVIGATION_CALLBACKS_V1['legacy'],1),
+                ('onOpenOpenerlessNavigation',gate.NAVIGATION_CALLBACKS_V1['context'],new_flags)]
+
+    def test_old_and_new_default_callbacks_are_required(self):self.verify(self.entries(),True)
+    def test_old_callback_alone_does_not_claim_context(self):self.verify(self.entries()[:1],False)
+    def test_new_abstract_method_breaks_old_implementers(self):self.verify(self.entries(0x0401),False)
+    def test_static_lookalike_is_not_a_callback(self):self.verify(self.entries(9),False)
+    def test_private_callback_is_not_exported(self):self.verify(self.entries(2),False)
+    def test_class_lookalike_is_not_client_interface(self):self.verify(self.entries(),False,class_flags=1)
+
+
 class BridgeAbiTest(unittest.TestCase):
     def test_product_manifest_fingerprints_the_selected_host_checkout(self):
         source = next(p for p in gate.PRODUCT_CAPABILITY_CANDIDATES if p.is_file())
@@ -99,6 +125,19 @@ class BridgeAbiTest(unittest.TestCase):
             self.assertTrue(gate.kernel_oidc_guest_login_facts()['declared'])
         with patch.object(gate, '_read_source', return_value='class OldBridge {}'):
             self.assertFalse(gate.kernel_oidc_guest_login_facts()['declared'])
+
+    def test_private_scope_needs_explicit_query_and_full_group(self):
+        group = '''public static String reserveOidcGuestLoginV1(int id, String login) {}
+        public static boolean resumeOidcGuestLoginV1(String a, String b, String c, String d) {}
+        public static void cancelOidcGuestLoginV1(String ticket) {}'''
+        query = 'public static int getOidcGuestLoginCapabilitiesV1() {}'
+        with patch.object(gate, '_read_source', return_value=group):
+            self.assertFalse(gate.kernel_oidc_guest_login_facts()['supported_scopes']['eligible_incognito'])
+        with patch.object(gate, '_read_source', return_value=group + query):
+            self.assertEqual({'getOidcGuestLoginCapabilitiesV1':'()I'}, gate.kernel_oidc_guest_login_facts()['capability_query'])
+            self.assertTrue(gate.kernel_oidc_guest_login_facts()['supported_scopes']['eligible_incognito'])
+        with patch.object(gate, '_read_source', return_value=query):
+            with self.assertRaises(SystemExit):gate.kernel_oidc_guest_login_facts()
 
 
 if __name__ == '__main__':

@@ -175,7 +175,7 @@ OIDC_GUEST_LOGIN_V1 = {
 }
 
 
-def class_public_static_methods(data: bytes, expected_class: str | None = None) -> set[tuple[str, str]]:
+def class_public_static_methods(data: bytes, expected_class: str | None = None, *, require_static: bool = True, require_interface: bool = False) -> set[tuple[str, str]]:
     """Read JVM method descriptors without loading or executing an SDK class."""
     import struct
     position = 0
@@ -217,6 +217,8 @@ def class_public_static_methods(data: bytes, expected_class: str | None = None) 
     flags, this_class, _ = struct.unpack(">HHH", take(6))
     if not flags & 1:
         raise ValueError("bridge class is not public")
+    if require_interface and not flags & 0x0200:
+        raise ValueError("callback type is not an interface")
     if expected_class is not None and strings.get(classes.get(this_class)) != expected_class:
         raise ValueError("bridge class name does not match its archive path")
     take(2 * number(2))  # interfaces
@@ -234,7 +236,7 @@ def class_public_static_methods(data: bytes, expected_class: str | None = None) 
         flags, name, descriptor = struct.unpack(">HHH", take(6))
         if name not in strings or descriptor not in strings:
             raise ValueError("invalid method name or descriptor index")
-        if flags & 0x0009 == 0x0009:
+        if flags & 1 and (bool(flags & 8) if require_static else not flags & (8 | 0x0400)):
             methods.add((strings[name], strings[descriptor]))
         attributes()
     attributes()  # class attributes
@@ -254,10 +256,16 @@ def kernel_oidc_guest_login_facts() -> dict:
     if any(name in java for name in signatures) and not all(present.values()):
         err("OIDC guest login V1 必须整体提供三个 public static 精确签名")
     declared = all(present.values())
+    query = bool(re.search(r"public\s+static\s+int\s+getOidcGuestLoginCapabilitiesV1\s*\(\s*\)", java))
+    if query and not declared:
+        err("OIDC scope capability query requires the complete V1 bridge")
     return {"version": 1, "declared": declared,
             "class": "co.arupa.plugin.ArupaPluginBridge",
             "methods": OIDC_GUEST_LOGIN_V1 if declared else {},
-            "note": "静态 Java ABI 声明；运行可用性需三方法整体探测与实际授权验收。"}
+            "capability_query": {"getOidcGuestLoginCapabilitiesV1": "()I"} if query else {},
+            "scope_bits": {"regular": 1, "eligible_incognito": 2},
+            "supported_scopes": {"regular": declared, "eligible_incognito": declared and query},
+            "note": "V1 三方法整体探测；能力查询由同包原生库返回 scope bits。无查询按常规限定识别；无痕仍须单独许可及可信来源准入，运行结论以实际授权验收为准。"}
 
 
 def verify_aar_oidc_guest_login(aar_path: Path) -> dict:
@@ -272,12 +280,65 @@ def verify_aar_oidc_guest_login(aar_path: Path) -> dict:
                 methods = class_public_static_methods(jar.read(
                     "co/arupa/plugin/ArupaPluginBridge.class"),
                     expected_class="co/arupa/plugin/ArupaPluginBridge")
-        missing = [name for name, descriptor in OIDC_GUEST_LOGIN_V1.items()
+        required = {**OIDC_GUEST_LOGIN_V1, **fact.get("capability_query", {})}
+        missing = [name for name, descriptor in required.items()
                    if (name, descriptor) not in methods]
         if missing:
             err(f"{Path(aar_path).name} OIDC guest login V1 ABI 缺失或签名不符: " + ", ".join(missing))
     except (KeyError, ValueError, zipfile.BadZipFile) as failure:
         err(f"{Path(aar_path).name} OIDC bridge class 无法核验: {failure}")
+    return fact
+
+
+NAVIGATION_CALLBACKS_V1 = {
+    "legacy": "(ILjava/lang/String;)Z",
+    "context": "(ILjava/lang/String;Ljava/lang/String;)Z",
+}
+
+
+def kernel_message_navigation_facts() -> dict:
+    java_path = ROOT / "aar/android/java/src/co/arupa/kernel/ChromiumWebView.java"
+    java = _strip_comments(_read_source(java_path)) if (SRC / java_path).is_file() else ""
+    callback = bool(re.search(r"default\s+boolean\s+onOpenOpenerlessNavigation\s*\(\s*int\s+\w+\s*,\s*String\s+\w+\s*,\s*String\s+\w+", java))
+    message_path = ROOT / "plugin/arupa_message_channel.cc"
+    message = _strip_comments(_read_source(message_path)) if (SRC / message_path).is_file() else ""
+    return {
+        "version": 1, "declared": callback and "OneTimeMessageCloseError" in message and "kArupaDiagnosticLegacyClose" not in message,
+        "diagnostic_legacy_close": "kArupaDiagnosticLegacyClose" in message,
+        "navigation_callback_class": "co.arupa.kernel.ChromiumWebView$Client",
+        "navigation_callbacks": NAVIGATION_CALLBACKS_V1 if callback else {},
+        "navigation_context_version": 1 if callback else 0,
+        "navigation_context_fields": ["chainId", "initiatorChainId", "disposition", "openMode",
+            "sourceDocumentId", "sourceFrameId", "sourceTabId", "sourceWebContentsId",
+            "sourceExtensionId", "userActivation", "partitionDomain", "partitionName",
+            "inMemory", "privateSessionGeneration", "method", "isFormSubmission"],
+        "extension_call_context_fields": ["navigationProvenanceVersion", "triggerSource",
+            "triggerEvent", "triggerEventId", "triggerUserActivation"],
+        "message_outcomes": ["delivered_no_reply", "sync_reply", "async_reply", "no_receiver",
+            "async_interrupted", "listener_error"],
+        "callback_no_reply": "Chromium legacy runtime.lastError behavior retained",
+        "implicit_same_tab_reply": "original document/frame for native causal messages; explicit documentId preserved",
+        "note": "Source and ABI declaration only; acceptance requires actual Worker and document evidence.",
+    }
+
+
+def verify_aar_message_navigation(aar_path: Path) -> dict:
+    import io
+    import zipfile
+    fact = kernel_message_navigation_facts()
+    if not fact["declared"]:
+        return fact
+    name = "co/arupa/kernel/ChromiumWebView$Client"
+    try:
+        with zipfile.ZipFile(aar_path) as aar:
+            with zipfile.ZipFile(io.BytesIO(aar.read("classes.jar"))) as jar:
+                methods = class_public_static_methods(jar.read(name + ".class"),
+                    expected_class=name, require_static=False, require_interface=True)
+        for descriptor in NAVIGATION_CALLBACKS_V1.values():
+            if ("onOpenOpenerlessNavigation", descriptor) not in methods:
+                err(f"{aar_path.name}: missing public default navigation callback {descriptor}")
+    except (KeyError, ValueError, zipfile.BadZipFile) as failure:
+        err(f"{aar_path.name}: navigation callback ABI cannot be verified: {failure}")
     return fact
 
 
@@ -1449,9 +1510,10 @@ def verify_aar_contract(aar_path: Path, expected: dict | None = None) -> dict:
             err(f"{aar_path.name} 内嵌契约与源码不同源: 字段 {key} 不一致 —— "
                 f"陈旧/混装的 AAR，拒绝交付。")
     bridge = verify_aar_oidc_guest_login(aar_path)
+    navigation = verify_aar_message_navigation(aar_path)
     return {"aar": aar_path.name, "digest": got["contractDigest"],
             "schema_version": got["schemaVersion"],
-            "oidc_guest_login_bridge": bridge}
+            "oidc_guest_login_bridge": bridge, "message_navigation_bridge": navigation}
 
 
 def verify_cross_abi_contract(aar_paths: list) -> dict:
@@ -2306,6 +2368,7 @@ def source_facts() -> dict:
 def verified_facts() -> dict:
     facts = source_facts()
     facts["oidc_guest_login_bridge"] = kernel_oidc_guest_login_facts()
+    facts["message_navigation_bridge"] = kernel_message_navigation_facts()
     verify_capability_claims(facts["routing"], facts["mv3_permissions"],
                              facts["netdisk_schemas"], facts["worker_window"],
                              facts["wake_outbox"], facts["java_facade"])
@@ -2376,7 +2439,8 @@ def capability_manifest_data(ver: str, n: int, locked: dict, abi: dict) -> dict:
         # chrome.storage.local/session/onChanged 的可核对事实（区语义/配额回报/
         # onChanged 真实性/内部键隔离）。
         "chrome_storage": kernel_storage_facts(),
-        "native_bridge_features": {"oidc_guest_login": kernel_oidc_guest_login_facts()},
+        "native_bridge_features": {"oidc_guest_login": kernel_oidc_guest_login_facts(),
+                                   "message_navigation": kernel_message_navigation_facts()},
         "android_product_contract": verify_current_android_product_contract(),
         # Service worker：onStartup 每会话一次 / 注册失败有界自愈。
         "service_worker": kernel_sw_facts(),

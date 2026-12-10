@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and package Arupa kernels and Nomad browsers without fetching sources."""
+"""Build and package Arupa kernels and Nomad/Panda browsers without fetching sources."""
 from __future__ import annotations
 
 import argparse
@@ -35,7 +35,7 @@ ACTIONS_ORDER = ("gen", "build", "package", "publish")
 
 def build_parser():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("project", choices=("arupa_desktop", "arupa_android", "nomad_desktop", "nomad_android", "desktop", "android"))
+    p.add_argument("project", choices=("arupa_desktop", "arupa_android", "nomad_desktop", "nomad_android", "panda_android", "desktop", "android"))
     p.add_argument("actions", nargs="*", help="gen / build / package / publish / all（默认 all；浏览器仅 build + package；publish 仅内核）")
     p.add_argument("--os", type=normalize_os, choices=tuple(MATRIX), default="")
     p.add_argument("--args", type=Path, help="build 目录内的 GN 配置；默认 build/<os>/args.gn")
@@ -479,9 +479,9 @@ def main(argv=None):
     args = p.parse_args(argv)
     F.DRY_RUN = args.dry_run
     project = ALIASES.get(args.project, args.project)
-    # 浏览器工程与内核工程按前缀区分：arupa_* 是内核，nomad_* 是浏览器外壳。
-    is_browser = project in ("nomad_desktop", "nomad_android")
-    is_android = project in ("arupa_android", "nomad_android")
+    # 浏览器外壳使用独立源码目录；Android 外壳共用 Gradle 构建流程。
+    is_browser = project in ("nomad_desktop", "nomad_android", "panda_android")
+    is_android = project in ("arupa_android", "nomad_android", "panda_android")
     target_os = args.os or ("android" if is_android else F.HOST_OS)
     target_os = normalize_os(target_os)
     if target_os not in MATRIX or is_android != (target_os == "android"):

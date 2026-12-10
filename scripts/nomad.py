@@ -4,11 +4,13 @@ from __future__ import annotations
 import fnmatch
 import glob
 import hashlib
+from contextlib import contextmanager
 import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -23,6 +25,30 @@ import kernel_facade
 import kernel_oom_guard
 import source_provenance
 import toolchains
+
+ANDROID_BROWSER_PROJECTS = ('nomad_android', 'panda_android')
+
+
+@contextmanager
+def android_workspace_lock(root, project):
+    if F.DRY_RUN:
+        yield
+        return
+    # Android builds run on Linux. Import locally so desktop entrypoints can
+    # still load this module on Windows. Keep locks outside Gradle clean paths.
+    import fcntl
+    folder = root / '.build/android-browser-locks'
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / (project + '.lock')).open('a+b') as stream:
+        try:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            F.err(f'{project} 已有构建或打包任务正在运行；请等待其完成后重试。'
+                  '同一工程不能同时 clean/assemble 或打包。')
+        try:
+            yield
+        finally:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
 def prepare_dotnet(args, repo, project=None):
@@ -760,11 +786,57 @@ def validate_apk(path, arch):
         F.err(f'APK 架构不匹配: {path}，期望 {abi}，实际 {sorted(abis)}')
 
 
-def android_build(root, args, arch, output):
-    repo = root / 'nomad_android'
+def validate_android_signing(repo, wrapper, args, arch):
+    if args.variant != 'release':
+        return
+    properties = repo / 'keystore.properties'
+    if F.DRY_RUN:
+        F.log(f'(dry-run) 检查 Release 签名配置: {properties}')
+        return
+    if not properties.is_file():
+        F.err(f'Release 签名配置缺失: {properties}；请接入该浏览器已有的发布签名配置。'
+              '仅编译测试包可添加 --variant debug。尚未执行 Gradle clean 或 Release 版本领号。')
+    # Let AGP validate the actual signing configuration and keystore path before
+    # clean/assemble. This task does not allocate a new Release APK version.
+    F.run(['bash', wrapper, ':app:validateSigningRelease', f'-PkernelAbi={arch}',
+           '--max-workers', str(args.jobs)], repo)
+
+
+def android_delivery_mismatch(root, args, repo, arch, aar, manifest, expected, actual):
+    record = json.loads(manifest.read_text())
+    delivery = record.get('kernelDeliveryIds', {}).get(arch, record.get('kernelDeliveryId', '未知'))
+    message = (f'AAR 与 runtime-manifest.json 指纹不匹配：{repo.name}/{arch}\n'
+               f'  清单交付: {delivery}\n  AAR: {aar}\n'
+               f'  预期 SHA-256: {expected}\n  实际 SHA-256: {actual}\n'
+               '请通过完整 SDK 安装器同步 AAR、资源及两份清单；不要只修改指纹。')
+    matches = set()
+    for directory in {root / 'dist', Path(args.dist_dir).resolve()}:
+        for stage in directory.glob('arupa-android-*-static-*'):
+            capability = stage / 'capability-manifest.json'
+            candidate = stage / f'kernel/{arch}/arupa-kernel.aar'
+            try:
+                locked = json.loads(capability.read_text()).get('locked_sha256', {})
+                if locked.get(f'{arch}/arupa-kernel.aar') == actual and digest(candidate) == actual:
+                    matches.add(stage.resolve())
+            except (OSError, ValueError):
+                continue
+    if len(matches) == 1:
+        stage = matches.pop()
+        command = ['python3', str(root / 'scripts/packaging/install-arupa-android-delivery.py'),
+                   str(stage), str(repo), '--arch', 'all']
+        message += '\n匹配当前 AAR 的本地交付，完整校验并安装命令：\n  ' + shlex.join(command)
+    else:
+        message += '\n安装入口: python3 scripts/packaging/install-arupa-android-delivery.py <完整SDK目录> ' + repo.name + ' --arch all'
+    return message
+
+
+def android_build(root, args, project, arch, output):
+    if project not in ANDROID_BROWSER_PROJECTS:
+        F.err(f'不支持的 Android 浏览器工程: {project}')
+    repo = root / project
     wrapper = repo / 'gradlew'
     if not wrapper.is_file():
-        F.err(f'缺少 {wrapper}；请先 fetch nomad_android')
+        F.err(f'缺少 {wrapper}；请先准备 {project} 源码和 Gradle wrapper')
     prepare_android_sdk(args, repo)
     aar = repo / f'app/libs/kernel/{arch}/arupa-kernel.aar'
     if not aar.is_file():
@@ -776,8 +848,11 @@ def android_build(root, args, arch, output):
     manifest = repo / 'tools/ci/runtime-manifest.json'
     if manifest.exists():
         expected = json.loads(manifest.read_text()).get('files', {}).get(aar.relative_to(repo).as_posix())
-        if expected and expected != digest(aar):
-            F.err('AAR 与 runtime-manifest.json 指纹不匹配；请同步完整内核交付，不能混用版本')
+        if expected:
+            actual = digest(aar)
+            if expected != actual:
+                F.err(android_delivery_mismatch(root, args, repo, arch, aar, manifest, expected, actual))
+    validate_android_signing(repo, wrapper, args, arch)
     # Gradle's ABI builds share outputs. Clean the whole project before each ABI so stale APKs
     # cannot be mislabeled as the next architecture, and cross-module Kotlin/KSP artifacts
     # (e.g. core built by a mismatched pre-release compiler) cannot leak into this build.
@@ -847,11 +922,12 @@ def desktop_provenance(root, args, target_os, arch, version):
 
 
 def delivery_base(identity):
-    """构建目录与交付目录的公共名字：nomad-<os>-<arch>-<version>-<release|debug>。
+    """构建目录与交付目录的公共名字：<product>-<os>-<arch>-<version>-<variant>。
 
-    统一用产品名 nomad（不再带 nomad_desktop / nomad_android 的项目名），桌面与 Android
-    靠 os 字段区分，release/debug 靠 variant 区分；交付目录名再追加 -<序号>。"""
-    return (f"nomad-{identity['os']}-{identity['arch']}-"
+    Nomad 沿用 nomad 前缀，独立 Panda 使用 panda 前缀；交付再追加 -<序号>。
+    避免两种 Android 宿主共用构建目录、交付序号和裁剪范围。"""
+    product = 'panda' if identity.get('project') == 'panda_android' else 'nomad'
+    return (f"{product}-{identity['os']}-{identity['arch']}-"
             f"{identity['version']}-{identity['variant']}")
 
 
@@ -969,8 +1045,15 @@ def run(root, args, project, target_os, arches, version, actions):
         F.err('浏览器使用 .NET/Gradle；不支持 gen。GN 配置请用于 arupa_desktop/arupa_android')
     if args.args:
         F.err('--args 仅用于 Arupa 内核；浏览器通过交付件消费内核')
-    if project == 'nomad_android' and args.delivery:
+    if project in ANDROID_BROWSER_PROJECTS and args.delivery:
         F.err('Android 请将内核交付接入 app/libs/kernel/<arch> 并更新 runtime-manifest.json；--delivery 用于 PC')
+    if project in ANDROID_BROWSER_PROJECTS:
+        with android_workspace_lock(root, project):
+            return run_targets(root, args, project, target_os, arches, version, actions)
+    return run_targets(root, args, project, target_os, arches, version, actions)
+
+
+def run_targets(root, args, project, target_os, arches, version, actions):
     for arch in arches:
         identity = {'project': project, 'os': target_os, 'arch': arch, 'version': version, 'variant': args.variant}
         # 构建目录与交付目录同名（交付再追加 -<序号>），便于按同一个名字定位产物。
@@ -986,7 +1069,7 @@ def run(root, args, project, target_os, arches, version, actions):
             if project == 'nomad_desktop':
                 desktop_build(root, args, target_os, arch, version, output)
             else:
-                android_build(root, args, arch, output)
+                android_build(root, args, project, arch, output)
             if not F.DRY_RUN:
                 provenance_after = (desktop_provenance(root, args, target_os, arch, version)
                                     if provenance_before is not None else None)

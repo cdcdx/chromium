@@ -17,13 +17,22 @@ bash build.sh arupa_android package --zip
 # bash build.sh arupa_android publish
 
 
+# nomad
 echo "\n\n\n ====> migrate"
 bash scripts/migrate.sh
 
-
 echo "\n\n\n ====> build nomad apk (--variant debug / release)"
-# bash build.sh nomad_android build package --os android --arch x64 --variant debug
-bash build.sh nomad_android build package --os android --arch arm64 --variant debug
+# bash build.sh nomad_android build package --os android --arch arm64 --variant debug
+bash build.sh nomad_android build package --os android --arch arm64
+
+
+# panda
+echo "\n\n\n ====> migrate"
+bash scripts/migrate1.sh
+
+echo "\n\n\n ====> build panda apk (--variant debug / release)"
+# bash build.sh panda_android build package --os android --arch arm64 --variant debug
+bash build.sh panda_android build package --os android --arch arm64
 
 
 # echo "\n\n\n ====> kvm"
