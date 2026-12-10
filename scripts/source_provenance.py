@@ -63,7 +63,11 @@ def repository(path: Path) -> dict:
 
 
 def abi_version(root: Path) -> str:
-    header = (root / "arupa_desktop/public/arupa_kernel_capi.h").read_text(encoding="utf-8")
+    return header_abi(root / "arupa_desktop/public/arupa_kernel_capi.h")
+
+
+def header_abi(path: Path) -> str:
+    header = path.read_text(encoding="utf-8-sig")
     major = re.search(r"^#define ARUPA_KERNEL_ABI_MAJOR (\d+)$", header, re.M)
     minor = re.search(r"^#define ARUPA_KERNEL_ABI_MINOR (\d+)$", header, re.M)
     if not major or not minor:
@@ -129,9 +133,35 @@ def kernel_delivery_provenance(path: Path) -> dict:
     value = json.loads(stamp.read_text(encoding="utf-8"))
     if value.get("schema") != 2 or "source" not in value:
         raise RuntimeError(f"invalid kernel delivery source provenance: {stamp}")
+    if value["source"].get("abi") != header_abi(path / "include/arupa_kernel_capi.h"):
+        raise RuntimeError("kernel delivery provenance ABI differs from delivered header")
+    artifacts = value.get("artifacts")
+    if not isinstance(artifacts, dict) or not artifacts:
+        raise RuntimeError("kernel delivery lacks artifact provenance")
+    for name, expected in artifacts.items():
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or name in (".", ".."):
+            raise RuntimeError("unsafe artifact provenance path")
+        file = path / "kernel" / name
+        if not file.is_file() or file_sha256(file) != expected:
+            raise RuntimeError(f"kernel delivery artifact provenance mismatch: {name}")
     return {"pathName": path.name, "stampSha256": file_sha256(stamp),
             "sha256SumsSha256": sums_sha256,
             "source": value["source"], "kernelArtifacts": value["artifacts"]}
+
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description="Validate the successful build before SDK packaging")
+    parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--os", choices=["mac", "win", "linux"], required=True)
+    parser.add_argument("--arch", required=True)
+    parser.add_argument("--version", required=True)
+    args = parser.parse_args()
+    identity = {"project": "arupa_desktop", "os": args.os, "arch": args.arch,
+                "version": args.version, "link": "static"}
+    validate_kernel_stamp(args.root.resolve(), args.out.resolve(), args.os, identity)
+    print("PASS current source, ABI and built artifact provenance")
 
 
 def _is_delivery_intermediate(name: str) -> bool:

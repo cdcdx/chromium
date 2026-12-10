@@ -431,7 +431,7 @@ public static void LoadDll(string dllPath) {
 <tr>
   <td><code>void arupa_kernel_destroy(<br>&nbsp;&nbsp;ArupaKernel* kernel)</code></td>
   <td><span class="pill ok">✅ runtime-verified</span></td>
-  <td>当前实现：detach browser 线程 + leak 单例（content 无公开"退 main-loop"嵌入 API，干净关停待 Phase2）。进程退出前调。</td>
+  <td>正常销毁 View 并关闭 Chromium。非 UI 线程调用等待关停；UI 回调中调用为异步，继续等待 lifecycle stopped。一个进程只能初始化一次，停止后须启动新的 Host。原生入口与 Cookie 契约见 <a href="03-native-host-cookie-persistence.html">SDK ABI 1.61 接入说明</a>。</td>
 </tr>
 <tr>
   <td><code>void arupa_free(void* p)</code></td>

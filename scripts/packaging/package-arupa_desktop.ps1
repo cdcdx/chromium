@@ -767,6 +767,13 @@ foreach ($cpu in $Archs) {
     }
     $script:OutUsed = $out
 
+    # Keep direct invocation subject to the source/ABI/artifact build gate.
+    & python (Join-Path $Root 'scripts\source_provenance.py') --root $Root `
+        --out $out --os win --arch $cpu --version $Ver
+    if ($LASTEXITCODE -ne 0) {
+        Fail '内核构建溯源已过期；请先通过 build.py build 更新构建记录'
+    }
+
     if ($DistName) {
         $dist = Join-Path $DistDir $DistName
     } else {

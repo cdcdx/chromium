@@ -629,6 +629,12 @@ for cpu in "${ARCHS[@]}"; do
   [[ -d "${OUT}" ]] || err "没有 out 目录（先跑 scripts/build-arupa-desktop.sh --arch ${cpu}）: ${OUT}"
   OUT_USED="${OUT}"
 
+  # The direct packager must enforce the same gate as build.py. In particular,
+  # a manual Ninja rebuild must not inherit an older ABI/artifact success stamp.
+  python3 "${ROOT_DIR}/scripts/source_provenance.py" --root "${ROOT_DIR}" \
+    --out "${OUT}" --os "${OS}" --arch "${cpu}" --version "${VER}" \
+    || err "内核构建溯源已过期；请先通过 build.py build 更新构建记录"
+
   DIST="${DIST_DIR}/arupa-${OS}-${cpu}-${VER}-static-${NUM}"
   if [[ -e "${DIST}" ]]; then
     if [[ "${FORCE}" -eq 1 ]]; then

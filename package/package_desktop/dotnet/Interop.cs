@@ -13,6 +13,24 @@ namespace Arupa
         public const string Dll = "arupa_kernel";
         public const int ABI_MAJOR = 1;
 
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        internal delegate int OnGpuFrameNative(IntPtr user, IntPtr descriptor);
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct GpuFrameSinkV1
+        {
+            public UIntPtr size;
+            public IntPtr on_frame, user;
+            public int max_in_flight, lease_timeout_ms;
+        }
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int arupa_webview_set_gpu_frame_sink(IntPtr view, ref GpuFrameSinkV1 sink);
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl, EntryPoint = "arupa_webview_set_gpu_frame_sink")]
+        internal static extern int arupa_webview_clear_gpu_frame_sink(IntPtr view, IntPtr sink);
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int arupa_gpu_frame_release(ulong leaseId);
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern IntPtr arupa_webview_get_gpu_frame_state_json(IntPtr view);
+
         // .NET does not support LPArray<LPUTF8Str> for this C ABI on every
         // runtime. Own the UTF-8 strings and the char** table through the call.
         internal sealed class Utf8FileChooserPaths : IDisposable
@@ -71,6 +89,21 @@ namespace Arupa
         internal static extern int arupa_kernel_get_state();
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         internal static extern IntPtr arupa_kernel_get_capabilities_json();
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct CookiePersistenceOptionsV1
+        {
+            public UIntPtr size;
+            public int memory_only, initialization_timeout_ms, restore_session_cookies;
+            [MarshalAs(UnmanagedType.LPUTF8Str)] public string? macos_keychain_service;
+        }
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int arupa_kernel_set_cookie_persistence_options(in CookiePersistenceOptionsV1 options);
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern IntPtr arupa_kernel_get_cookie_persistence_state_json();
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern IntPtr arupa_webview_get_cookie_persistence_state_json(IntPtr view);
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int arupa_kernel_retry_cookie_persistence(IntPtr kernel, ulong expectedGeneration);
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         internal static extern int arupa_webview_set_viewport(IntPtr view, in ViewportV1 viewport);
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]

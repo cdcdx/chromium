@@ -375,7 +375,7 @@ def ensure_windows_python3(depot):
     directory = windows_python3_dir(depot)
     if directory is not None:
         prepend_path(directory)
-        log(f"python3: {directory}（绕开 Windows 应用执行别名存根）")
+        log(f"python3: {directory}（绕开应用执行别名存根）")
         return
     exe, pre = windows_real_python()
     if exe is None:

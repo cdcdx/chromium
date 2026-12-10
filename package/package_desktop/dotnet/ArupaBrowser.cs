@@ -436,12 +436,22 @@ namespace Arupa
         }
     }
 
+    public sealed class ArupaCookiePersistenceOptions
+    {
+        public bool MemoryOnly { get; set; }
+        public int InitializationTimeoutMs { get; set; } = 10000;
+        public bool RestoreSessionCookies { get; set; } = true;
+        public string? MacOSKeychainService { get; set; }
+    }
+
     public sealed class ArupaKernelOptions
     {
         public string? UserDataDir { get; set; }       // null = incognito
         public string Locale { get; set; } = "en-US";
         public string? PakDir { get; set; }
         public bool FingerprintHardening { get; set; } = true;
+        /// <summary>Optional process startup policy. Requires cookie.persistence.v1.</summary>
+        public ArupaCookiePersistenceOptions? CookiePersistence { get; set; }
         /// <summary>FB-P011: OSR 设备缩放。0/1 = 不强制(dpr=1); 1.5 = 150% DPI 物理出帧+锐利
         /// (宿主须配合物理出帧 Resize(w*dsf, h*dsf))。默认 0 = 不强制。</summary>
         public double DeviceScaleFactor { get; set; }
@@ -610,6 +620,23 @@ namespace Arupa
             Interop.arupa_kernel_supports("capabilities.v1") == 1
                 ? Interop.TakeOwned(Interop.arupa_kernel_get_capabilities_json()) : null;
 
+        /// <summary>Metadata only. persistentReady is not a disk flush receipt.</summary>
+        public static string? GetCookiePersistenceStateJson() =>
+            Supports("cookie.persistence.v1")
+                ? Interop.TakeOwned(Interop.arupa_kernel_get_cookie_persistence_state_json()) : null;
+
+        /// <summary>0 accepted/idempotent, 9 busy/stale, 10 requires a NEW host.
+        /// Poll the state after acceptance; existing memory stores never switch in place.</summary>
+        public int RetryCookiePersistence(ulong expectedGeneration)
+        {
+            if (_handle == IntPtr.Zero) throw new ObjectDisposedException(nameof(ArupaKernel));
+            if (!Supports("cookie.persistence.v1")) throw new NotSupportedException("cookie.persistence.v1");
+            int result = Interop.arupa_kernel_retry_cookie_persistence(_handle, expectedGeneration);
+            if (result is not (0 or 9 or 10))
+                throw new InvalidOperationException($"Cookie recovery rejected: {result}");
+            return result;
+        }
+
         /// <summary>Flush all loaded cookie stores, even after every view has closed.
         /// Keep this kernel alive until completion. Requires cookie.flush.v1.</summary>
         public async Task FlushCookiesAsync()
@@ -645,6 +672,20 @@ namespace Arupa
         public ArupaKernel(ArupaKernelOptions? opts = null)
         {
             opts ??= new ArupaKernelOptions();
+            if (opts.CookiePersistence is { } cookie)
+            {
+                if (!Supports("cookie.persistence.v1")) throw new NotSupportedException("cookie.persistence.v1");
+                var policy = new Interop.CookiePersistenceOptionsV1
+                {
+                    size = (UIntPtr)Marshal.SizeOf<Interop.CookiePersistenceOptionsV1>(),
+                    memory_only = cookie.MemoryOnly ? 1 : 0,
+                    initialization_timeout_ms = cookie.InitializationTimeoutMs,
+                    restore_session_cookies = cookie.RestoreSessionCookies ? 1 : 0,
+                    macos_keychain_service = cookie.MacOSKeychainService,
+                };
+                int configured = Interop.arupa_kernel_set_cookie_persistence_options(in policy);
+                if (configured != 0) throw new InvalidOperationException($"Cookie policy rejected: {configured}");
+            }
             // Native Windows apphosts supply sandbox services from their EXE.
             // A missing bootstrap is an error; library embedding must never
             // silently disable the sandbox.
@@ -1826,9 +1867,28 @@ namespace Arupa
         }
     }
 
+    /// <summary>ABI 1.62 main-surface GPU metadata. Handle is borrowed in the
+    /// producer process. Copy via DuplicateHandle/Mach IPC; ACK the lease only
+    /// after all consumer GPU reads complete. See arupa_gpu_frame.h.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct GpuFrameInfo
+    {
+        public UIntPtr Size;
+        public ulong LeaseId, StreamId, CaptureGeneration, ViewportGeneration, Sequence;
+        public ulong ResourceIdHigh, ResourceIdLow, Handle;
+        public int HandleType, PixelFormat, ColorSpace, SyncType, Width, Height;
+        public double DeviceScaleFactor;
+        public long CaptureBeginUs, ReadyUs;
+        public ulong AdapterLuid;
+        public int SurfaceKind, Reserved;
+    }
+
     public sealed class ArupaWebView : IDisposable
     {
         private IntPtr _handle;
+        private readonly Interop.OnGpuFrameNative _onGpuFrame;
+        private Func<GpuFrameInfo, int>? _gpuFrameHandler;
+        private int _gpuMutation;
         private readonly object _evalLifetime = new();
         private readonly NativeEvalRequests _evalRequests = new();
         // 保持托管 delegate 存活 (防 GC 回收导致 native 调空指针)。
@@ -2056,6 +2116,16 @@ namespace Arupa
         internal ArupaWebView(IntPtr kernel, ArupaWebViewOptions opts)
         {
             _onPaint = OnPaintThunk;
+            _onGpuFrame = (_, pointer) =>
+            {
+                try
+                {
+                    if (pointer == IntPtr.Zero || Marshal.ReadIntPtr(pointer).ToInt64() < Marshal.SizeOf<GpuFrameInfo>()) return 0;
+                    var handler = System.Threading.Volatile.Read(ref _gpuFrameHandler);
+                    return handler?.Invoke(Marshal.PtrToStructure<GpuFrameInfo>(pointer)) ?? 0;
+                }
+                catch { return 0; }
+            };
             _onCursor = (u, ct) => CursorChanged?.Invoke(ct);   // FB-P016
             _onRenderGone = (u, crashed) => RenderProcessGone?.Invoke(crashed != 0);   // FB-P017
             _onNavigationState = (u, json) => { try { NavigationStateChanged?.Invoke(Interop.Utf8(json)); } catch { } };
@@ -2431,7 +2501,8 @@ namespace Arupa
             int result = checkedApi
                 ? Interop.arupa_webview_open_devtools_checked(_handle, frontend._handle)
                 : Interop.arupa_webview_open_devtools(_handle, frontend._handle);
-            if (result != 0)
+            // The checked API returns ARUPA_OK; the legacy API returns 1 on success.
+            if (checkedApi ? result != 0 : result != 1)
                 throw new InvalidOperationException($"arupa_webview_open_devtools failed: {result}");
         }
 
@@ -2820,6 +2891,45 @@ namespace Arupa
         }
         /// <summary>同步落盘 cookie (退出前调, 防丢)。</summary>
         public void FlushCookies() => Interop.arupa_webview_flush_cookies(_handle);
+        /// <summary>Actual view storage mode, including incognito and memory fallback.</summary>
+        public string? GetCookiePersistenceStateJson()
+        {
+            if (_handle == IntPtr.Zero) throw new ObjectDisposedException(nameof(ArupaWebView));
+            return ArupaKernel.Supports("cookie.persistence.v1")
+                ? Interop.TakeOwned(Interop.arupa_webview_get_cookie_persistence_state_json(_handle)) : null;
+        }
+        /// <summary>Register the producer-side UI callback (0=decline, 1=accept,
+        /// 2=replace pending frame). Never block this callback on IPC/GPU work.
+        /// Concurrent registration returns BUSY. Null selects CPU. Linux and
+        /// old SDKs return UNSUPPORTED. Does not activate a hidden View.</summary>
+        public int SetGpuFrameSink(Func<GpuFrameInfo, int>? handler, int maxInFlight = 3, int leaseTimeoutMs = 1000)
+        {
+            if (_handle == IntPtr.Zero) throw new ObjectDisposedException(nameof(ArupaWebView));
+            if (!ArupaKernel.Supports("osr.gpu_frame.v1")) return 6;
+            if (System.Threading.Interlocked.Exchange(ref _gpuMutation, 1) != 0) return 9;
+            var previous = _gpuFrameHandler;
+            try
+            {
+                System.Threading.Volatile.Write(ref _gpuFrameHandler, handler);
+                int result;
+                if (handler == null) result = Interop.arupa_webview_clear_gpu_frame_sink(_handle, IntPtr.Zero);
+                else
+                {
+                    var sink = new Interop.GpuFrameSinkV1 { size = (UIntPtr)Marshal.SizeOf<Interop.GpuFrameSinkV1>(),
+                        on_frame = Marshal.GetFunctionPointerForDelegate(_onGpuFrame), max_in_flight = maxInFlight,
+                        lease_timeout_ms = leaseTimeoutMs };
+                    result = Interop.arupa_webview_set_gpu_frame_sink(_handle, ref sink);
+                }
+                if (result != 0) System.Threading.Volatile.Write(ref _gpuFrameHandler, previous);
+                return result;
+            }
+            finally { System.Threading.Volatile.Write(ref _gpuMutation, 0); GC.KeepAlive(_onGpuFrame); }
+        }
+        public string? GetGpuFrameStateJson() => ArupaKernel.Supports("osr.gpu_frame.v1")
+            ? Interop.TakeOwned(Interop.arupa_webview_get_gpu_frame_state_json(_handle)) : null;
+        /// <summary>Producer-process ACK, thread safe and valid after View disposal.</summary>
+        public static int ReleaseGpuFrame(ulong leaseId) => ArupaKernel.Supports("osr.gpu_frame.v1")
+            ? Interop.arupa_gpu_frame_release(leaseId) : 6;
         /// <summary>订阅 WebContents 导航快照；旧内核返回 false。</summary>
         public bool ObserveNavigationState()
         {
