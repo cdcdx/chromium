@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import xml.etree.ElementTree as ET
@@ -14,7 +15,9 @@ from apple_tools import xcode_directory
 
 
 SUPPORTED = {('win', 'x64'), ('mac', 'arm64'), ('mac', 'x64'), ('linux', 'x64')}
-EXCLUDED_SOURCE = {'.npmrc'}
+PRODUCTION_LOCAL = '.env.production.local'
+PRODUCTION_BUILD_KEYS = ('VITE_AD_APP_KEY', 'MAIN_VITE_CUSTOMER_SECRET')
+EXCLUDED_SOURCE = {'.npmrc', PRODUCTION_LOCAL}
 
 
 def enabled(args, target_os, arch):
@@ -56,7 +59,8 @@ def source_identity(root, args, target_os, arch):
 
 def child_environment(source, scratch, identity):
     env = {key: value for key, value in os.environ.items()
-           if not key.startswith(('VITE_', 'PHOTON_INSTALLER_', 'NOMAD_PHOTON_'))}
+           if key not in PRODUCTION_BUILD_KEYS
+           and not key.startswith(('VITE_', 'PHOTON_INSTALLER_', 'NOMAD_PHOTON_'))}
     # Never let standalone installer configuration or inherited endpoints change
     # the embedded environment. Keep private registry configuration outside staging.
     env.pop('ELECTRON_RUN_AS_NODE', None)
@@ -66,6 +70,29 @@ def child_environment(source, scratch, identity):
     if (source / '.npmrc').is_file():
         env['NPM_CONFIG_USERCONFIG'] = str(source / '.npmrc')
     return env
+
+
+def monitoring_environment(node, source, environment, env):
+    if environment != 'production':
+        return env
+
+    credentials = {key: os.environ.get(key, '') for key in PRODUCTION_BUILD_KEYS}
+    credentials['VITE_AD_APP_KEY'] = credentials['VITE_AD_APP_KEY'].strip()
+    local = source / PRODUCTION_LOCAL
+    if not all(credentials.values()) and local.is_file():
+        # Use the same dotenv parser as Photon. Only return the selected keys,
+        # and keep the local file outside the build snapshot.
+        result = subprocess.run([node, '-e',
+            "const profile = require('node:util').parseEnv(require('node:fs').readFileSync(process.argv[1], 'utf8'));"
+            "process.stdout.write(JSON.stringify(Object.fromEntries(process.argv.slice(2).map(key => [key, profile[key]]))));",
+            str(local), *PRODUCTION_BUILD_KEYS], env=env, capture_output=True, encoding='utf-8')
+        if result.returncode != 0:
+            raise RuntimeError(f'无法读取 Photon 生产构建配置 {PRODUCTION_LOCAL}')
+        fallback = json.loads(result.stdout)
+        credentials['VITE_AD_APP_KEY'] = credentials['VITE_AD_APP_KEY'] or fallback.get('VITE_AD_APP_KEY', '').strip()
+        credentials['MAIN_VITE_CUSTOMER_SECRET'] = credentials['MAIN_VITE_CUSTOMER_SECRET'] or fallback.get('MAIN_VITE_CUSTOMER_SECRET', '')
+
+    return {**env, **{key: value for key, value in credentials.items() if value}}
 
 
 def run(command, cwd, env, label, private=False):
@@ -105,11 +132,32 @@ def prepare_native_tools(node, target_os, root, cwd, env):
     env['NODE_API_INCLUDE_DIR'] = str(cache / info['version'] / 'include/node')
 
 
+def installed_dependencies_match_lockfile(source):
+    lock = source / 'node_modules/.pnpm/lock.yaml'
+    return lock.is_file() and lock.read_text(encoding='utf-8') == (source / 'pnpm-lock.yaml').read_text(encoding='utf-8')
+
+
+def browser_account_origin(browser, environment):
+    config = ET.parse(browser / 'Config/RemoteEnvironments.props')
+    property_name = 'NomadProductionDomain' if environment == 'production' else 'NomadTestDomain'
+    return config.findtext(f'.//{property_name}', default='').strip()
+
+
+def pin_embedded_account_profile(snapshot, browser, environment):
+    origin = browser_account_origin(browser, environment)
+    if not origin:
+        raise RuntimeError('浏览器缺少内嵌 Photon 账号 API 配置')
+    # Photon pins the account API in both monitoring and Vite from this profile.
+    # Keep the standalone profile intact and bind only the embedded snapshot.
+    profile = snapshot / f'.env.{environment}'
+    contents = profile.read_text(encoding='utf-8')
+    key = 'VITE_NOMAD_AUTH_BASE_URL'
+    contents = re.sub(rf'(?m)^[ \t]*(?:export[ \t]+)?{key}[ \t]*=.*(?:\n|$)', '', contents)
+    profile.write_text(f'{contents.rstrip()}\n{key}={origin}\n', encoding='utf-8')
+
+
 def reusable_mac_dependencies(source, arch):
     modules = source / 'node_modules'
-    lock = modules / '.pnpm/lock.yaml'
-    if not lock.is_file() or lock.read_bytes() != (source / 'pnpm-lock.yaml').read_bytes():
-        return False
     expected = 'x86_64' if arch == 'x64' else 'arm64'
     for relative in ('electron/dist/Electron.app/Contents/MacOS/Electron', 'sqlite3/build/Release/node_sqlite3.node'):
         binary = modules / relative
@@ -131,6 +179,7 @@ def prepare(root, args, target_os, arch, scratch):
         F.log(f'(dry-run) 隔离构建 Photon {source}，环境 {"production" if args.env == "prod" else "sit"}，组装 Modules/Netdisk（{target_os}/{arch}）')
         return scratch / 'Netdisk'
     identity = source_identity(root, args, target_os, arch)
+    browser = root / 'nomad_desktop'
     if not (source / 'src/main/embedded/runtime.ts').is_file():
         raise RuntimeError('Photon 源码缺少浏览器嵌入认证；请使用 feature/embed-brower 分支，通过 --photon-source 指定')
     node = shutil.which('node')
@@ -152,13 +201,15 @@ def prepare(root, args, target_os, arch, scratch):
         destination = snapshot / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(original, destination)
+    pin_embedded_account_profile(snapshot, browser, identity['environment'])
     env = child_environment(source, scratch, identity)
     if target_os == 'mac':
         env.update(npm_config_arch=arch, npm_config_platform='darwin')
-    if target_os == 'mac' and reusable_mac_dependencies(source, arch):
+    same_lock = installed_dependencies_match_lockfile(source)
+    if target_os == 'mac' and same_lock and reusable_mac_dependencies(source, arch):
         run(['cp', '-cRP', source / 'node_modules', snapshot / 'node_modules'], snapshot, env,
             f'复制锁文件及架构匹配的 Photon macOS {arch} 依赖到暂存目录')
-    elif target_os != 'mac' and (source / 'node_modules/electron/package.json').is_file():
+    elif target_os != 'mac' and same_lock and (source / 'node_modules/electron/package.json').is_file():
         run([node, '-e', "require('node:fs').symlinkSync(process.argv[1],process.argv[2],process.platform==='win32'?'junction':'dir')",
              source / 'node_modules', snapshot / 'node_modules'], snapshot, env, '复用已安装的 Photon 依赖（不改写原构建输出）')
     else:
@@ -173,18 +224,19 @@ def prepare(root, args, target_os, arch, scratch):
             '补齐 Electron 运行文件', private=True)
     if not (snapshot / 'node_modules/electron/dist' / executable).is_file():
         raise RuntimeError('Electron 安装未生成目标平台运行文件，请检查下载配置')
-    run([node, snapshot / 'scripts/build-monitoring.mjs', identity['environment']], snapshot, env,
+    build_env = monitoring_environment(node, source, identity['environment'], env)
+    run([node, snapshot / 'scripts/build-monitoring.mjs', identity['environment']], snapshot, build_env,
         '构建 Photon 网盘（' + identity['environment'] + '）')
     # Reuse the same staging, authentication and native dependency gates as CI.
-    stage = root / 'nomad_desktop/Scripts/experiments/PhotonPackage/stage-runtime.mjs'
+    stage = browser / 'Scripts/experiments/PhotonPackage/stage-runtime.mjs'
     env['NOMAD_PHOTON_TARGET_ARCH'] = arch
     module = scratch / 'Netdisk'
     prepare_native_tools(node, target_os, root, snapshot, env)
-    run([node, stage, snapshot, module, '--asar'], root / 'nomad_desktop', env, '组装 Photon/Electron/播放器及原生帧适配器')
+    run([node, stage, snapshot, module, '--asar'], browser, env, '组装 Photon/Electron/播放器及原生帧适配器')
     if source_identity(root, args, target_os, arch) != identity:
         raise RuntimeError('Photon 源码在构建期间变化，请重新构建')
     (module / 'source-pin.json').write_text(json.dumps(identity, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-    validate_module(module, root / 'nomad_desktop', target_os, arch, identity['environment'])
+    validate_module(module, browser, target_os, arch, identity['environment'])
     return module
 
 
@@ -200,9 +252,7 @@ def validate_module(module, browser, target_os, arch, environment):
         raise RuntimeError('Photon 模块平台、架构、环境或认证协议不匹配')
     if metadata.get('runtimeLayout') != 'shared-electron-v1' or metadata.get('playerExecutable') != metadata.get('electron'):
         raise RuntimeError('Photon 网盘和播放器必须共用同一 Electron 运行时')
-    config = ET.parse(browser / 'Config/RemoteEnvironments.props')
-    expected = next((e.text.strip() for e in config.iter()
-                     if e.tag == ('NomadProductionDomain' if environment == 'production' else 'NomadTestDomain')), None)
+    expected = browser_account_origin(browser, environment)
     if not expected or metadata.get('accountApiOrigin') != expected:
         raise RuntimeError('Photon 账号环境与浏览器不匹配')
     for key in ['electron', 'application', 'workingDirectory', 'adapter', 'playerIcon', 'playerExecutable']:
@@ -219,7 +269,7 @@ def validate_module(module, browser, target_os, arch, environment):
         raise RuntimeError('Photon 原生运行依赖尚未通过目标平台验证')
     if target_os == 'mac' and components.get('nativeFrameValidation') != 'passed':
         raise RuntimeError('Photon 原生帧适配器尚未通过随包 Electron 运行验证')
-    if any(p.name.lower() in ['.npmrc', '.env', '.env.local'] for p in module.rglob('*') if p.is_file()):
+    if any(p.name.lower() in EXCLUDED_SOURCE | {'.env', '.env.local'} for p in module.rglob('*') if p.is_file()):
         raise RuntimeError('Photon 交付目录混入构建凭据文件')
     return metadata
 

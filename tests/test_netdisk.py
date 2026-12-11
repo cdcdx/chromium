@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -31,6 +32,7 @@ class NetdiskTest(unittest.TestCase):
         self.write('photon-desktop/package.json', '{"version":"1.1.6"}')
         self.write('photon-desktop/src/main/embedded/runtime.ts')
         self.write('photon-desktop/.npmrc', 'private-token=not-a-runtime-file')
+        self.write('photon-desktop/.env.production.local', 'VITE_AD_APP_KEY=excluded-fixture')
         for args in (['init', '-q'], ['add', '.'],
                      ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'fixture']):
             subprocess.run(['git', '-C', str(source), *args], check=True, capture_output=True)
@@ -76,7 +78,9 @@ class NetdiskTest(unittest.TestCase):
         initial = netdisk.source_identity(self.root, self.args, 'win', 'x64')
         self.assertEqual(initial['environment'], 'sit')
         self.write('photon-desktop/.npmrc', 'private-token=replaced')
+        self.write('photon-desktop/.env.production.local', 'VITE_AD_APP_KEY=changed-fixture')
         self.assertEqual(initial, netdisk.source_identity(self.root, self.args, 'win', 'x64'))
+        self.assertNotIn('.env.production.local', netdisk.source_files(self.root / 'photon-desktop'))
         self.write('photon-desktop/src/main/embedded/runtime.ts', 'changed source')
         edited = netdisk.source_identity(self.root, self.args, 'win', 'x64')
         self.assertNotEqual(initial['sourceSha256'], edited['sourceSha256'])
@@ -88,13 +92,55 @@ class NetdiskTest(unittest.TestCase):
         source = self.source()
         identity = netdisk.source_identity(self.root, self.args, 'win', 'x64')
         with patch.dict(os.environ, {'VITE_API_BASE_URL': 'https://wrong.invalid',
+                        'MAIN_VITE_CUSTOMER_SECRET': 'local-only',
                         'PHOTON_INSTALLER_CONFIG': 'standalone.json', 'NOMAD_PHOTON_ELECTRON_DIST': 'wrong',
                         'ELECTRON_RUN_AS_NODE': '1'}):
             env = netdisk.child_environment(source, self.root / 'scratch', identity)
-        for key in ['VITE_API_BASE_URL', 'PHOTON_INSTALLER_CONFIG', 'NOMAD_PHOTON_ELECTRON_DIST', 'ELECTRON_RUN_AS_NODE']:
+        for key in ['VITE_API_BASE_URL', 'MAIN_VITE_CUSTOMER_SECRET', 'PHOTON_INSTALLER_CONFIG',
+                    'NOMAD_PHOTON_ELECTRON_DIST', 'ELECTRON_RUN_AS_NODE']:
             self.assertNotIn(key, env)
         self.assertEqual(env['NPM_CONFIG_USERCONFIG'], str(source / '.npmrc'))
         self.assertIn('-embedded-sit-', env['VITE_SENTRY_RELEASE'])
+
+    @unittest.skipUnless(shutil.which('node'), 'Node.js is required to parse Photon dotenv')
+    def test_production_monitoring_gets_only_selected_credentials(self):
+        node = shutil.which('node')
+        source = self.source()
+        self.write('photon-desktop/.env.production.local',
+                   'VITE_AD_APP_KEY="file # advertisement"\nMAIN_VITE_CUSTOMER_SECRET=file-customer\n'
+                   'VITE_API_BASE_URL=https://wrong.invalid\nUNRELATED=ignored\n')
+        inherited = {'VITE_AD_APP_KEY': ' shell-advertisement ', 'VITE_API_BASE_URL': 'https://wrong.invalid',
+                     'MAIN_VITE_CUSTOMER_SECRET': ''}
+        with patch.dict(os.environ, inherited):
+            env = netdisk.child_environment(source, self.root / 'scratch',
+                netdisk.source_identity(self.root, self.args, 'win', 'x64'))
+            self.assertEqual(netdisk.monitoring_environment(node, source, 'sit', env), env)
+            built = netdisk.monitoring_environment(node, source, 'production', env)
+        self.assertEqual(built, {**env, 'VITE_AD_APP_KEY': 'shell-advertisement',
+                                'MAIN_VITE_CUSTOMER_SECRET': 'file-customer'})
+        with patch.dict(os.environ, {'VITE_AD_APP_KEY': ' ', 'MAIN_VITE_CUSTOMER_SECRET': 'shell-customer'}):
+            built = netdisk.monitoring_environment(node, source, 'production', env)
+        self.assertEqual(built, {**env, 'VITE_AD_APP_KEY': 'file # advertisement',
+                                'MAIN_VITE_CUSTOMER_SECRET': 'shell-customer'})
+
+    def test_dependency_cache_requires_current_pnpm_lock(self):
+        source = self.source()
+        self.write('photon-desktop/pnpm-lock.yaml', 'current: lock\n')
+        self.assertFalse(netdisk.installed_dependencies_match_lockfile(source))
+        self.write('photon-desktop/node_modules/.pnpm/lock.yaml', 'old: lock\n')
+        self.assertFalse(netdisk.installed_dependencies_match_lockfile(source))
+        self.write('photon-desktop/node_modules/.pnpm/lock.yaml').write_bytes(b'current: lock\r\n')
+        self.assertTrue(netdisk.installed_dependencies_match_lockfile(source))
+
+    def test_embedded_profile_uses_selected_browser_account_origin(self):
+        self.module()
+        for environment, origin in [('production', 'https://prod.invalid'), ('sit', 'https://sit.invalid')]:
+            with self.subTest(environment=environment):
+                profile = self.write(f'scratch/.env.{environment}',
+                    'export VITE_NOMAD_AUTH_BASE_URL = https://standalone.invalid\nVITE_NOMAD_NETDISK_TOKEN_MODE=direct\n')
+                netdisk.pin_embedded_account_profile(profile.parent, self.root / 'nomad_desktop', environment)
+                self.assertEqual(profile.read_text(encoding='utf-8'),
+                                 f'VITE_NOMAD_NETDISK_TOKEN_MODE=direct\nVITE_NOMAD_AUTH_BASE_URL={origin}\n')
 
     def test_validates_both_layouts_and_both_environments(self):
         for target, arch in [('mac', 'arm64'), ('mac', 'x64'), ('win', 'x64'), ('linux', 'x64')]:
@@ -139,9 +185,13 @@ class NetdiskTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, '目标平台'):
             self.validate(module)
         report.write_text('{"dependencyCheck":true,"runtimeValidation":"passed"}')
-        (module / '.npmrc').write_text('private configuration')
-        with self.assertRaisesRegex(RuntimeError, '凭据'):
-            self.validate(module)
+        for name in ['.npmrc', '.env.production.local']:
+            with self.subTest(name=name):
+                configuration = module / name
+                configuration.write_text('private configuration')
+                with self.assertRaisesRegex(RuntimeError, '凭据'):
+                    self.validate(module)
+                configuration.unlink()
 
     def test_package_rejects_missing_module_and_stale_pin(self):
         self.source()

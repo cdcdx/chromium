@@ -66,15 +66,18 @@ git branch -D flex/desktop/154.0.8037.21
 git checkout -b flex/desktop/154.0.8037.21
 git apply ../patches/src-desktop.diff
 
-git fetch gogs refs/heads/android/154.0.8037.21:refs/remotes/gogs/android/154.0.8037.21
-git branch --set-upstream-to=gogs/android/154.0.8037.21 android/154.0.8037.21
-git push gogs HEAD:refs/heads/android/154.0.8037.21
-git pull gogs
-
+# 和gogs分支绑定
 git fetch gogs refs/heads/desktop/154.0.8037.21:refs/remotes/gogs/desktop/154.0.8037.21
 git branch --set-upstream-to=gogs/desktop/154.0.8037.21 desktop/154.0.8037.21
+# 推送分支到gogs
 git push gogs HEAD:refs/heads/desktop/154.0.8037.21
+# 从gogs拉取分支
 git pull gogs
+
+# 浅克隆拉取
+git fetch gogs refs/heads/158.0.8127.108:refs/remotes/gogs/158.0.8127.108 --depth=1
+# 删除远程分支
+git push gogs --delete flex/backup flex/mivpn1101 integration/mivpn
 
 # 禁用自动合并
 git config pull.rebase false

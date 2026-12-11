@@ -384,6 +384,10 @@ Windows 还需 Visual C++ 构建工具和 Python 以编译原生帧适配器；N
 macOS 需要目标架构的 Node.js 和 Node-API 头文件，以及 Xcode。打包会实际启动随包 Electron，检查 SQLite 和原生帧适配器。
 构建在隔离目录生成 Photon 输出，不复用、覆盖源码目录已有的 `out/`；`--env test` 对应
 Photon SIT，`--env prod` 对应 Photon production，并核对浏览器与网盘的账号环境一致。
+生产构建通过环境变量读取 `VITE_AD_APP_KEY` 和 `MAIN_VITE_CUSTOMER_SECRET`，缺失时读取
+Photon 源码目录下的 `.env.production.local`。只有 Photon 的生产编译进程接收这两项配置，
+本地配置文件不进入暂存源码或交付包。嵌入构建的账号 API 取自对应的浏览器环境，
+网盘业务 API 等配置沿用 Photon 对应环境的构建配置。
 交付包含 Electron、Photon ASAR、原生依赖、标签页适配器及播放器，Windows/Linux 放在
 `Modules/Netdisk`，macOS 放在 `.app/Contents/Resources/Modules/Netdisk` 并参与整包签名。
 `build-manifest.json` 记录 Photon 提交和源码摘要；单独 `package` 会再次核对组件及源码。
