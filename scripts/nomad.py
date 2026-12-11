@@ -8,6 +8,7 @@ import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import subprocess
@@ -23,6 +24,7 @@ import fetch as F
 import gen_arupa_desktop_abi
 import kernel_facade
 import kernel_oom_guard
+from macos_dmg import prepare_dmg_tools
 import netdisk
 import release_symbols
 import source_provenance
@@ -1197,10 +1199,35 @@ def delivery_base(identity):
     return name
 
 
+def build_nomad_dmg(args, root, app, dmg, identity):
+    browser = root / 'nomad_desktop'
+    environment = (app / 'Contents/Resources/nomad-api-environment').read_text(encoding='utf-8').strip()
+    expected = 'production' if identity['env'] == 'prod' else 'test'
+    if environment.casefold() != expected:
+        F.err(f'Nomad DMG 应用环境应为 {expected}，实际为 {environment}')
+    with (app / 'Contents/Info.plist').open('rb') as stream:
+        version = plistlib.load(stream)['CFBundleShortVersionString']
+    dotnet = prepare_dotnet(args, browser)
+    with tempfile.TemporaryDirectory(prefix='.dmg-layout-', dir=dmg.parent) as temporary:
+        props = {
+            'MacDist': 'dmg', 'MacDistRoot': temporary, 'AppBundlePath': app, 'DmgPath': dmg,
+            'Version': version, 'MacConfiguration': identity['variant'].capitalize(),
+            'MacRuntimeIdentifier': f"osx-{identity['arch']}", 'NomadApiEnvironment': environment,
+        }
+        signing_identity = F.cget(F.load_config(), 'mac_code_sign_identity')
+        if signing_identity:
+            props['MacCodeSignIdentity'] = signing_identity
+        F.run([dotnet, 'msbuild', browser / 'Scripts/macos/package.proj', '-nologo', '-t:BuildDmg',
+               *(f'-p:{key}={value}' for key, value in props.items())], browser)
+
+
 def package(args, output, identity, *, source_root=None):
     keep = max(0, args.keep)
+    dmg_requested = getattr(args, 'dmg', False)
     if F.DRY_RUN:
         F.log(f'(dry-run) 校验并打包 {output} -> {args.dist_dir}/{delivery_base(identity)}-<n>')
+        if dmg_requested:
+            F.log('(dry-run) 将签名的 Nomad .app 封装为 DMG')
         F.log('(dry-run) 清理残留（*.trash-*、.publish-*、.browser-package-*）'
               + (f'；同身份交付保留最近 {keep} 份' if keep else '；保留全部交付'))
         return
@@ -1239,16 +1266,26 @@ def package(args, output, identity, *, source_root=None):
         F.err(f'交付序号正在被占用（可能是上次打包中断的残留）：{lock}；'
               '确认没有并发打包后删除该文件再重试')
     stage = None
+    dmg_name = None
     try:
         stage = Path(tempfile.mkdtemp(prefix='.browser-package-', dir=destination))
         copy_payload_tree(output, stage, identity['os'])
+        delivery_files = dict(actual)
         if identity['os'] == 'mac':
-            for app in stage.glob('*.app'):
+            apps = list(stage.glob('*.app'))
+            for app in apps:
                 F.run(['codesign', '--verify', '--deep', '--strict', app])
                 if identity.get('project') == 'nomad_desktop' and netdisk.enabled(args, 'mac', identity['arch']):
                     netdisk.check_signed_mac_runtime(app, root / 'nomad_desktop', identity['arch'])
+            if dmg_requested:
+                if len(apps) != 1:
+                    F.err(f'Nomad DMG 交付需要唯一 .app，实际 {len(apps)} 个: {stage}')
+                dmg_name = f'{final.name}.dmg'
+                dmg = stage / dmg_name
+                build_nomad_dmg(args, root, apps[0], dmg, identity)
+                delivery_files[dmg_name] = digest(dmg)
         (stage / 'SHA256SUMS.txt').write_text(
-            ''.join(f'{hash_value}  {name}\n' for name, hash_value in sorted(actual.items())),
+            ''.join(f'{hash_value}  {name}\n' for name, hash_value in sorted(delivery_files.items())),
             encoding='utf-8')
         # 与 save_output 同理：Windows 上刚写完上千个文件后句柄可能延迟释放，
         # rename 偶发失败；重试原子 rename 而不是立刻让 finally 的 rmtree
@@ -1302,6 +1339,8 @@ def package(args, output, identity, *, source_root=None):
             except OSError as lock_error:
                 F.log(f'警告: lock 文件未能删除（{lock_error}）: {lock}')
     F.log(f'浏览器交付包: {final}')
+    if dmg_name:
+        F.log(f'Nomad DMG: {final / dmg_name}')
     return final
 
 
@@ -1325,6 +1364,8 @@ def run(root, args, project, target_os, arches, version, actions):
         F.err('--args 仅用于 Arupa 内核；浏览器通过交付件消费内核')
     if project == 'nomad_android' and args.delivery:
         F.err('Android 请将内核交付接入 app/libs/kernel/<arch> 并更新 runtime-manifest.json；--delivery 用于 PC')
+    if getattr(args, 'dmg', False) and not F.DRY_RUN:
+        prepare_dmg_tools(root, root / 'nomad_desktop', 'NOMAD_DMG_PYTHON')
     # 环境由构建入口统一指定（默认 test），覆盖 start.sh 预设值；bundle / updater /
     # KernelHost 等嵌套 dotnet 进程都从环境变量继承，无需逐条传 -p。
     # 注意 CLI 用 test/prod 命名产物目录，而 MSBuild 只接受 Test/Production，两者需显式映射。

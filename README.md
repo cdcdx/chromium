@@ -394,9 +394,18 @@ Photon 源码目录下的 `.env.production.local`。只有 Photon 的生产编�
 `--no-web` 仅跳过 WebUI，不跳过网盘；如需纯浏览器包，显式使用 `--no-netdisk`。
 Linux 使用原生 Node-API 出帧桥、共享内存和 Unix socket，构建需要 C++20 编译器及 Node-API 头文件（如 libnode-dev，或设置 NODE_API_INCLUDE_DIR）。
 Electron/播放器的动态库优先从模块自身目录加载。其他未列出的架构保留纯浏览器打包行为。
-Panda 使用 `photon-desktop-panda` 的 `feat/browser-embedded` 分支。该网盘只提供生产嵌入构建。
-在 macOS 上运行 `bash start.sh panda release prod`，构建 Panda 和熊猫网盘并生成 DMG，
-产物位于 `dist/panda-mac-<架构>-release-prod/<时间>/panda/`。
+macOS 下 `bash start.sh nomad` 默认交付 `.app`，`bash start.sh nomad --dmg` 会生成 DMG。
+直接调用 `bash build.sh nomad_desktop package --dmg` 可将已完成的对应构建封装为 DMG。
+Nomad 和 Panda 的三端脚本都默认构建 `release test`，显式指定 `release prod` 构建生产包。
+`all` 将选定的后端环境用于两款浏览器，Panda 使用 Release 构建配置。
+Panda 的测试包跳过熊猫网盘，生产包使用 `photon-desktop-panda` 的 `feat/browser-embedded` 分支构建网盘。
+在 macOS 上运行 `bash start.sh panda`，交付签名的 Panda 测试 `.app`。
+`bash start.sh panda --dmg` 交付 DMG。两款浏览器的 `--dmg` 都可以跟在配置和环境之后，
+例如 `bash start.sh panda release prod --dmg`。Panda 和 Nomad 的产物都直接放在 `dist/` 的编号交付目录中，
+例如 `dist/panda-mac-arm64-154.0.8037.21-release-1/`。生产包目录名额外带 `-prod`。
+Linux 和 Windows Bash 中，`bash start.sh nomad`、`bash start.sh panda` 默认交付打包目录，
+追加 `--zip` 会同时生成同名 ZIP。Windows PowerShell 使用 `./start.ps1 nomad` 或
+`./start.ps1 panda`，同样支持 `--zip`。Release 符号包独立于可分发 ZIP。
 也可在目标平台运行 `python3 scripts/netdisk.py panda_desktop out/panda-netdisk --env prod`，
 单独构建交给平台打包器的网盘模块。构建需要熊猫网盘的生产客服配置与私有 npm 依赖权限。
 网盘与播放器使用同一份 Electron 可执行文件，播放器保持独立进程，并通过运行时参数设置名称、图标和窗口身份。

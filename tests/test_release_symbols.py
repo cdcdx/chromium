@@ -41,3 +41,28 @@ class ReleaseSymbolsTests(unittest.TestCase):
    root=Path(temp);payload=root/'app';payload.mkdir();(payload/'NomadBrowser.exe').write_bytes(b'app');(payload/'app.pdb').write_bytes(b'first')
    symbols.separate(payload,root/'symbols');(root/'symbols/app.pdb').write_bytes(b'wrong')
    with self.assertRaisesRegex(RuntimeError,'changed after build'):symbols.archive(root/'symbols',root/'symbols.zip',{}, {'NomadBrowser.exe':symbols.digest(payload/'NomadBrowser.exe')},'manifest')
+
+
+class PandaReleaseSymbolsTests(unittest.TestCase):
+    def test_archive_binds_panda_entry_without_a_matching_pdb(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            payload = root / 'payload'
+            payload.mkdir()
+            entry = payload / 'PandaBrowser.exe'
+            entry.write_bytes(b'panda launcher')
+            pdb = payload / 'Browser.Core.pdb'
+            pdb.write_bytes(b'core symbols')
+
+            source = root / 'symbols'
+            symbols.separate(payload, source, entrypoint=entry.name)
+            self.assertFalse(pdb.exists())
+
+            payload_files = {entry.name: symbols.digest(entry)}
+            archive = root / 'panda.symbols.zip'
+            symbols.archive(source, archive, {'os': 'win', 'project': 'panda_desktop'},
+                            payload_files, 'build-manifest')
+            with zipfile.ZipFile(archive) as archived:
+                metadata = json.loads(archived.read('symbol-manifest.json'))
+                self.assertEqual(metadata['binaries'], payload_files)
+                self.assertEqual(archived.read(pdb.name), b'core symbols')

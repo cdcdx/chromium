@@ -1,20 +1,39 @@
 ﻿#!/usr/bin/env pwsh
-# 编译入口（Windows）—— 与 start.sh 功能一一对应，转发到 one.ps1（build 子命令）
-# 用法: .\start.ps1 [arupa|nomad|publish|all] [release|debug] [test|prod]
+# Windows 编译入口，转发到 one.ps1 的 build 子命令。
+# 用法: .\start.ps1 [arupa|nomad|panda|publish|all] [release|debug] [test|prod] [--zip]
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $One = Join-Path $Root 'one.ps1'
 $Jobs = 8
 
-# $env:NomadApiEnvironment='test'
+function Stop-Usage([string] $Message) {
+    [Console]::Error.WriteLine("[ERROR] $Message")
+    exit 1
+}
 
-# 全部参数先转字符串：$args 里的裸数字可能是数值类型；命令与配置按小写解析，
-# 与 start.sh 的 lower() 归一化一致
-$AllArgs = @($args | ForEach-Object { [string] $_ })
-$Command = if ($AllArgs.Count -ge 1 -and $AllArgs[0] -ne '') { $AllArgs[0].ToLowerInvariant() } else { 'all' }
-$Variant = if ($AllArgs.Count -ge 2 -and $AllArgs[1] -ne '') { $AllArgs[1].ToLowerInvariant() } else { 'release' }
-# 后端环境：test 编测试包（默认），prod 编生产包（转发 --env prod）。
-$ApiEnv = if ($AllArgs.Count -ge 3 -and $AllArgs[2] -ne '') { $AllArgs[2].ToLowerInvariant() } else { 'test' }
+$Command = if ($args.Count -ge 1 -and $args[0]) { ([string] $args[0]).ToLowerInvariant() } else { 'all' }
+$Positionals = @()
+$UseZip = $false
+foreach ($Argument in ($args | Select-Object -Skip 1)) {
+    $Token = ([string] $Argument).ToLowerInvariant()
+    switch ($Token) {
+        '--zip' { $UseZip = $true }
+        '--dmg' { Stop-Usage '--dmg 仅适用于 macOS。Windows 可用 --zip 额外生成 ZIP。' }
+        default {
+            if ($Token.StartsWith('-')) {
+                Stop-Usage "未知选项 $Argument"
+            }
+            $Positionals += $Token
+        }
+    }
+}
+if ($Positionals.Count -gt 2) { Stop-Usage '参数过多，请运行 .\start.ps1 help 查看用法。' }
+
+$Variant = if ($Positionals.Count -ge 1 -and $Positionals[0]) { $Positionals[0] } else { 'release' }
+$ApiEnv = if ($Positionals.Count -ge 2 -and $Positionals[1]) { $Positionals[1] } else { 'test' }
+if ($UseZip -and $Command -notin 'nomad', 'panda', 'all') {
+    Stop-Usage '--zip 适用于 nomad、panda 和 all。'
+}
 
 # 单步执行：标题 + one.ps1 参数。失败即中止，退出码透传（对应 bash 的 set -e）。
 # 原生命令的 stderr 在 one.ps1 内已降级为 Continue（见其顶部注释），
@@ -41,57 +60,58 @@ function Invoke-ArupaPublish {
     Invoke-Step 'arupa publish' @('build', 'arupa_desktop', 'publish')
 }
 
-function Invoke-NomadBuild {
-    param([string] $Variant, [string] $EnvName)
+function Invoke-BrowserBuild {
+    param([string] $Product, [string] $Variant, [string] $EnvName, [bool] $Zip)
 
-    Invoke-Step "nomad build ($Variant, $EnvName)" @('build', 'nomad_desktop', 'build', '--variant', $Variant, '--env', $EnvName)
-    Invoke-Step "nomad package ($Variant, $EnvName)" @('build', 'nomad_desktop', 'package', '--variant', $Variant, '--env', $EnvName)
+    $Project = "$($Product)_desktop"
+    $PackageArgs = @('build', $Project, 'package', '--variant', $Variant, '--env', $EnvName)
+    if ($Zip) { $PackageArgs += '--zip' }
+
+    Invoke-Step "$Product build ($Variant, $EnvName)" @('build', $Project, 'build', '--variant', $Variant, '--env', $EnvName)
+    Invoke-Step "$Product package ($Variant, $EnvName)" $PackageArgs
 }
 
 function Show-Usage {
     Write-Host @'
-用法: .\start.ps1 [命令] [构建配置] [后端环境]
+用法: .\start.ps1 [命令] [构建配置] [后端环境] [--zip]
 
   arupa                             编译 + 打包 arupa 内核
   nomad [release|debug] [test|prod] 编译 + 打包 nomad（默认 release + test）
+  panda [release|debug] [test|prod]  编译 + 打包 panda（默认 release + test）
   publish                           推送 arupa 交付包
-  all [release|debug] [test|prod]   编译 arupa + nomad（默认 release + test）
+  all [release|debug] [test|prod]   编译 arupa、nomad 和 panda（panda 使用 release）
   help                              显示本帮助
 
 后端环境 prod 会以 --env prod 传递，生成生产包（产物目录带 -prod 后缀）。
+Nomad 和 Panda 默认生成交付目录。添加 --zip 会同时生成 ZIP。
+熊猫网盘随 Panda 的 prod 包交付。
 '@
 }
 
-# switch 与 -in / -notin 本身大小写不敏感，与 start.sh 的小写归一化行为一致
+# 浏览器参数先校验，确保 all 模式也在构建内核前发现输入错误。
+if ($Command -in 'nomad', 'panda', 'all') {
+    if ($Variant -notin 'release', 'debug') {
+        Stop-Usage "未知构建配置 $Variant（可选 release / debug）"
+    }
+    if ($ApiEnv -notin 'test', 'prod') {
+        Stop-Usage "未知后端环境 $ApiEnv（可选 test / prod）"
+    }
+}
+
 switch ($Command) {
     'arupa' {
         Invoke-ArupaBuild
     }
-    'nomad' {
-        if ($Variant -notin 'release', 'debug') {
-            Write-Host "[ERROR] 未知构建配置: $Variant（可选 release / debug）" -ForegroundColor Red
-            exit 1
-        }
-        if ($ApiEnv -notin 'test', 'prod') {
-            Write-Host "[ERROR] 未知后端环境: $ApiEnv（可选 test / prod）" -ForegroundColor Red
-            exit 1
-        }
-        Invoke-NomadBuild $Variant $ApiEnv
+    { $_ -in 'nomad', 'panda' } {
+        Invoke-BrowserBuild $Command $Variant $ApiEnv $UseZip
     }
     'publish' {
         Invoke-ArupaPublish
     }
     'all' {
-        if ($Variant -notin 'release', 'debug') {
-            Write-Host "[ERROR] 未知构建配置: $Variant（可选 release / debug）" -ForegroundColor Red
-            exit 1
-        }
-        if ($ApiEnv -notin 'test', 'prod') {
-            Write-Host "[ERROR] 未知后端环境: $ApiEnv（可选 test / prod）" -ForegroundColor Red
-            exit 1
-        }
         Invoke-ArupaBuild
-        Invoke-NomadBuild $Variant $ApiEnv
+        Invoke-BrowserBuild 'nomad' $Variant $ApiEnv $UseZip
+        Invoke-BrowserBuild 'panda' 'release' $ApiEnv $UseZip
     }
     { $_ -in 'help', '-h', '--help' } {
         Show-Usage

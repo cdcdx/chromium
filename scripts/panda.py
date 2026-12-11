@@ -275,6 +275,11 @@ def desktop_project(repo, target_os, explicit):
 LINUX_KERNELHOST_PROJ = ('Posix', 'Browser.Linux.KernelHost', 'Browser.Linux.KernelHost.csproj')
 LINUX_KERNELHOST_EXE = 'Browser.Linux.KernelHost'
 
+# 品牌入口名取自 ProductProfiles/panda/profile.props 的 BrowserEntryPoint；
+# 桌面集成件的 id 与 Browser.Core/Platform/Linux/LinuxDefaultBrowserService 的默认值一致。
+PANDA_ENTRY = 'PandaBrowser'
+PANDA_DESKTOP_ID = 'browserbrowser.desktop'
+
 
 # 三端 OOP 宿主共享业务源。Windows 额外编入原有系统技能后端；其余源必须相同。
 KERNELHOST_PROJ = {
@@ -396,13 +401,13 @@ set -euo pipefail
 
 APP_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
-DESKTOP_ID="nomadbrowser.desktop"
+DESKTOP_ID="@DESKTOP_ID@"
 APP_DEST="$DATA_DIR/applications"
 ICON_DEST="$DATA_DIR/icons/hicolor/256x256/apps"
-TEMPLATE="$APP_DIR/nomadbrowser.desktop.in"
+TEMPLATE="$APP_DIR/$DESKTOP_ID.in"
 
-if [ ! -x "$APP_DIR/NomadBrowser" ]; then
-  echo "[ERROR] 找不到可执行文件 $APP_DIR/NomadBrowser；请先完整解压交付包。" >&2
+if [ ! -x "$APP_DIR/@PANDA_ENTRY@" ]; then
+  echo "[ERROR] 找不到可执行文件 $APP_DIR/@PANDA_ENTRY@；请先准备完整交付目录。" >&2
   exit 1
 fi
 if [ ! -f "$TEMPLATE" ]; then
@@ -417,7 +422,7 @@ EXEC_PATH="$APP_DIR/run.sh"
 ESCAPED="$(printf '%s' "$EXEC_PATH" | sed 's/[&|\\]/\\&/g')"
 sed "s|@EXEC@|$ESCAPED|" "$TEMPLATE" > "$APP_DEST/$DESKTOP_ID.tmp"
 mv -f "$APP_DEST/$DESKTOP_ID.tmp" "$APP_DEST/$DESKTOP_ID"
-cp -f "$APP_DIR/nomadbrowser.png" "$ICON_DEST/nomadbrowser.png"
+cp -f "$APP_DIR/pandabrowser.png" "$ICON_DEST/pandabrowser.png"
 
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$APP_DEST" >/dev/null 2>&1 || true
@@ -427,7 +432,7 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1; then
 fi
 
 echo "已注册桌面条目: $APP_DEST/$DESKTOP_ID"
-echo "启动器里应出现「逐风浏览器」；设为默认浏览器请在应用内或系统设置中操作。"
+echo "启动器里应出现「熊猫浏览器」；设为默认浏览器请在应用内或系统设置中操作。"
 """
 
 
@@ -475,7 +480,7 @@ def write_linux_desktop_integration(repo, payload):
 
     为什么是缺口而不是锦上添花：
       · Core/Platform/Linux/LinuxDefaultBrowserService 按 .desktop 的 id 查询/设置默认浏览器
-        （默认 id 就是 nomadbrowser.desktop），其文件头声明「便携包的 .desktop 由打包层交付」
+        （默认 id 为 browserbrowser.desktop），其文件头声明「便携包的 .desktop 由打包层交付」
         —— 而此前打包层并不产出它，"设为默认浏览器"在任何机器上都不可能成功；
       · MimeType 里的 x-scheme-handler/* 决定应用能否被系统选为 http/https 处理器；
       · StartupWMClass 决定窗口能否归到启动器图标下（否则任务栏会出现两个图标）。
@@ -484,39 +489,40 @@ def write_linux_desktop_integration(repo, payload):
     绝对路径（不会相对 .desktop 所在目录解析），而便携包解压到哪在打包时无从得知 ——
     只能由安装脚本在目标机上把真实路径填进模板。
     """
-    template = payload / 'nomadbrowser.desktop.in'
+    template = payload / (PANDA_DESKTOP_ID + '.in')
     template.write_text(
         '[Desktop Entry]\n'
         'Type=Application\n'
         'Version=1.0\n'
-        'Name=逐风浏览器\n'
-        'Name[en]=Nomad Browser\n'
+        'Name=熊猫浏览器\n'
+        'Name[en]=Panda Browser\n'
         'GenericName=Web Browser\n'
         'Comment=智能浏览器\n'
         'Exec="@EXEC@" %u\n'
         'TryExec=@EXEC@\n'
-        'Icon=nomadbrowser\n'
+        'Icon=pandabrowser\n'
         'Terminal=false\n'
         'Categories=Network;WebBrowser;\n'
         # 与 xdg-settings 那条路配套：有这些 MimeType 才可能被选为默认处理器。
         'MimeType=x-scheme-handler/http;x-scheme-handler/https;'
         'x-scheme-handler/about;x-scheme-handler/unknown;text/html;\n'
         'StartupNotify=true\n'
-        # Avalonia 在 X11 下用入口程序集名作 WM_CLASS（本工程 AssemblyName=NomadBrowser）。
-        'StartupWMClass=NomadBrowser\n', encoding='utf-8')
+        # Avalonia 在 X11 下用入口程序集名作 WM_CLASS（本工程 AssemblyName=$BrowserEntryPoint）。
+        f'StartupWMClass={PANDA_ENTRY}\n', encoding='utf-8')
 
-    icon = repo / 'Browser.Avalonia' / 'Assets' / 'logo.png'
+    icon = repo / 'ProductProfiles/panda/assets/logo.png'
     if not icon.is_file():
         F.err(f'缺少桌面图标源: {icon}')
-    shutil.copy2(icon, payload / 'nomadbrowser.png')
+    shutil.copy2(icon, payload / 'pandabrowser.png')
 
     installer = payload / 'install-desktop.sh'
-    installer.write_text(LINUX_DESKTOP_INSTALLER, encoding='utf-8')
+    installer.write_text(LINUX_DESKTOP_INSTALLER.replace('@DESKTOP_ID@', PANDA_DESKTOP_ID)
+                         .replace('@PANDA_ENTRY@', PANDA_ENTRY), encoding='utf-8')
     installer.chmod(0o755)
     sandbox_installer = payload / 'install-linux-sandbox.sh'
     sandbox_installer.write_text(LINUX_SANDBOX_INSTALLER, encoding='utf-8')
     sandbox_installer.chmod(0o755)
-    F.log('桌面集成: nomadbrowser.desktop.in + install-desktop.sh + install-linux-sandbox.sh + nomadbrowser.png')
+    F.log('桌面集成: browserbrowser.desktop.in + install-desktop.sh + install-linux-sandbox.sh + pandabrowser.png')
 
 
 def prune_foreign_native_runtimes(payload, rid):
@@ -677,7 +683,7 @@ def update_sdk_version(repo):
     if not props.is_file():
         return None
     for element in ET.parse(props).iter():
-        if element.tag.rsplit('}', 1)[-1] == 'NomadUpdateSdkVersion':
+        if element.tag.rsplit('}', 1)[-1] in ('BrowserUpdateSdkVersion', 'NomadUpdateSdkVersion'):
             return (element.text or '').strip() or None
     return None
 
@@ -777,7 +783,7 @@ def prepare_update_sdk(repo, dotnet):
     v1.3.0 起更新器改为消费 backend 发布的 Browser.Update.* 包，而本仓库的
     restore 走 build/nuget.config（只有 nuget.org）—— 私有包只能在全局缓存里命中。
     包来源依次为：Dependencies/UpdateSdk/<version>（仓库钉版，manifest 校验）、
-    NOMAD_UPDATE_SDK_FEED（私有源再加 NOMAD_UPDATE_SDK_CREDENTIALS）、已有本地 feed。"""
+    BROWSER_UPDATE_SDK_FEED（私有源再加 BROWSER_UPDATE_SDK_CREDENTIALS）、已有本地 feed。"""
     version = update_sdk_version(repo)
     if not version or F.DRY_RUN:
         return
@@ -803,15 +809,17 @@ def prepare_update_sdk(repo, dotnet):
     if not present() and bundled.is_dir() and copy_bundled_update_sdk(bundled, target, version):
         F.log(f'使用仓库自带 SDK {version}: {bundled}')
     if not present():
-        feed = os.environ.get('NOMAD_UPDATE_SDK_FEED', '').strip()
+        feed = (os.environ.get('BROWSER_UPDATE_SDK_FEED')
+                or os.environ.get('NOMAD_UPDATE_SDK_FEED') or '').strip()
         if not feed:
             F.err(f'缺少独立更新 SDK {version}: {", ".join(UPDATE_SDK_PACKAGES)}\n'
                   f'  release 出包用的 build/nuget.config 只挂 nuget.org，这些私有包只能在全局缓存里命中。\n'
-                  f'  请把四个包（附 manifest.json）放进 {bundled}，或设置 NOMAD_UPDATE_SDK_FEED'
-                  f'（私有源再加 NOMAD_UPDATE_SDK_CREDENTIALS），或直接放进 {target}')
+                  f'  请把四个包（附 manifest.json）放进 {bundled}，或设置 BROWSER_UPDATE_SDK_FEED'
+                  f'（私有源再加 BROWSER_UPDATE_SDK_CREDENTIALS），或直接放进 {target}')
         F.log(f'还原独立更新 SDK {version}: {feed}')
         restore_update_sdk(dotnet, version, [('update-sdk', feed)],
-                           os.environ.get('NOMAD_UPDATE_SDK_CREDENTIALS'))
+                           os.environ.get('BROWSER_UPDATE_SDK_CREDENTIALS')
+                           or os.environ.get('NOMAD_UPDATE_SDK_CREDENTIALS'))
     if not cached():
         F.log(f'预热 NuGet 全局缓存（本地 feed: {target}）')
         restore_update_sdk(dotnet, version,
@@ -875,7 +883,7 @@ def desktop_build(root, args, target_os, arch, version, output):
         os.environ.setdefault('DOTNET_CLI_USE_MSBUILD_SERVER', '0')
     dotnet = prepare_dotnet(args, repo, project)
     prepare_update_sdk(repo, dotnet)
-    props = [f'-p:ArupaDeliveryRoot={kernel}', f'-p:ArupaSdkDir={kernel}',
+    props = [f'-p:ArupaDeliveryRoot={kernel}', f'-p:ArupaSdkDir={kernel}', '-p:BrowserBrand=panda',
              f'-p:Platform={arch}', '-p:UseSharedCompilation=false', *restore_props]
     if target_os == 'mac':
         props += ['-p:BuildMac=true', f'-p:MacRuntimeIdentifier={rid}']
@@ -911,7 +919,7 @@ def desktop_build(root, args, target_os, arch, version, output):
             props.append(f'-p:ArupaKernelAssembly={stable}')
         else:
             F.log('交付顶层门面不可用，PC 仓也没有稳定副本 —— 交由 MSBuild 自行回落')
-    web = repo / 'NomadWebUI/nomadwebui'
+    web = repo / 'BrowserWebUI/browserwebui'
     if not args.no_web:
         if not (web / 'package.json').is_file():
             F.err(f'缺少 WebUI 项目: {web}；已有资源时可显式 --no-web')
@@ -931,7 +939,7 @@ def desktop_build(root, args, target_os, arch, version, output):
     try:
         native_symbols = repo / 'Scripts/packaging/separate-native-symbols.py'
         symbols = stage / 'symbols' if args.variant == 'release' else None
-        photon = netdisk.prepare(root, args, target_os, arch, stage)
+        photon = netdisk.prepare(root, args, target_os, arch, stage, 'panda_desktop')
         bundle_root = stage / 'bundles'
         publish_props = props + ([f'-p:MacDistRoot={bundle_root}',
                                   f'-p:LocalDebugOutputRoot={stage / "local"}',
@@ -941,7 +949,7 @@ def desktop_build(root, args, target_os, arch, version, output):
             publish_props += [f'-p:MacNativeSymbolsDirectory={symbols}']
         if photon and target_os == 'mac':
             # StageNetdiskModule runs before bundle signing, including nested Electron apps.
-            publish_props += [f'-p:NomadNetdiskModuleDirectory={photon}']
+            publish_props += [f'-p:BrowserNetdiskModuleDirectory={photon}']
         # Precompile the managed Windows startup paths in both configurations.
         # The Release payload also goes through Avalonia layout and ABP on first launch.
         if target_os == 'win':
@@ -988,7 +996,7 @@ def desktop_build(root, args, target_os, arch, version, output):
                 F.err('macOS bundle 缺少内核 Contents/Resources/arupa-mac')
         else:
             payload = stage / 'payload'
-            executable = payload / ('Browser.exe' if target_os == 'win' else 'NomadBrowser')
+            executable = payload / (PANDA_ENTRY + ('.exe' if target_os == 'win' else ''))
             if not executable.is_file():
                 F.err(f'发布缺少浏览器可执行文件: {executable}')
             # Windows starts the actual native host at the payload root. Keep
@@ -999,12 +1007,12 @@ def desktop_build(root, args, target_os, arch, version, output):
                 # 放在 copytree 之后：交付根的 kernel/ 是内核产出方的目录，不往里写，
                 # 只写我们自己的交付暂存目录（理由见 publish_linux_kernelhost）。
                 publish_linux_kernelhost(repo, payload / 'arupa-desktop', dotnet, cfg, rid, props)
-            resources = [repo / 'dist' / name / 'Resources' for name in (cfg, 'Debug', 'Release')]
-            resource = next((p for p in resources if (p / 'index.html').is_file()), None)
-            if resource:
-                shutil.copytree(resource, payload / 'Resources', dirs_exist_ok=True)
-            if not (payload / 'Resources/index.html').is_file():
-                F.err('发布缺少 WebUI Resources/index.html')
+            # WebUI 由 npm run build 的 deploy-resources 落到 brands/<brand>/webui（等同 mac 的
+            # WebUiResourceRoot），不再是 nomad 的 dist/<配置>/Resources。
+            web_resources = repo / 'artifacts/brands/panda/webui'
+            if not (web_resources / 'index.html').is_file():
+                F.err(f'发布缺少 WebUI 资源: {web_resources / "index.html"}')
+            shutil.copytree(web_resources, payload / 'Resources', dirs_exist_ok=True)
             if target_os == 'win':
                 template_tool = repo / 'tools/Browser.StartupTemplate/Browser.StartupTemplate.csproj'
                 if template_tool.is_file():
@@ -1019,7 +1027,7 @@ def desktop_build(root, args, target_os, arch, version, output):
                     'BROWSER_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"\n'
                     'cd "$BROWSER_DIR"\n'
                     'export LD_LIBRARY_PATH="$BROWSER_DIR/arupa-desktop${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n'
-                    'exec "$BROWSER_DIR/NomadBrowser" "$@"\n', encoding='utf-8')
+                    'exec "$BROWSER_DIR/' + PANDA_ENTRY + '" "$@"\n', encoding='utf-8')
                 launcher.chmod(0o755)
                 write_linux_desktop_integration(repo, payload)
                 prune_foreign_native_runtimes(payload, rid)
@@ -1042,7 +1050,7 @@ def desktop_build(root, args, target_os, arch, version, output):
             else:
                 F.log('当前浏览器分支未提供 Release 资源裁剪脚本，保留原始资源')
         if target_os == 'win' and args.variant == 'release':
-            summary = release_symbols.separate(payload, symbols)
+            summary = release_symbols.separate(payload, symbols, entrypoint=executable.name)
             F.log(f'Windows Release 符号已分离: {len(summary["files"])} 个 PDB，'
                   f'{sum(item["bytes"] for item in summary["files"].values())} 字节')
         elif symbols is not None and target_os in ('mac', 'linux') and native_symbols.is_file():
@@ -1055,7 +1063,7 @@ def desktop_build(root, args, target_os, arch, version, output):
             release_symbols.bind_native(payload, symbols, delivered.name if target_os == 'mac' else '')
         else:
             symbols = None
-        netdisk.validate_payload(root, args, target_os, arch, payload)
+        netdisk.validate_payload(root, args, target_os, arch, payload, 'panda_desktop')
         save_output(payload, output)
         if symbols is not None:
             save_output(symbols, release_symbols.directory(output))
@@ -1177,20 +1185,21 @@ def desktop_provenance(root, args, target_os, arch, version):
     kernel = source_provenance.kernel_delivery_provenance(
         delivery(root, args, target_os, arch, version))
     current = source_provenance.capture(root)
+    current['repositories']['panda'] = source_provenance.repository(root / 'panda_desktop')
     current['gnArgsSha256'] = kernel['source']['gnArgsSha256']
     # if current != kernel['source']:
     #     F.err('浏览器与内核交付源码基线不一致；请先以当前源码重建内核交付')
     return {'source': current, 'kernelDelivery': kernel,
-            'netdisk': netdisk.source_identity(root, args, target_os, arch)}
+            'netdisk': netdisk.source_identity(root, args, target_os, arch, 'panda_desktop')}
 
 
 def delivery_base(identity):
-    """构建目录与交付目录的公共名字：nomad-<os>-<arch>-<version>-<release|debug>[-prod]。
+    """构建目录与交付目录的公共名字：panda-<os>-<arch>-<version>-<release|debug>[-prod]。
 
-    统一用产品名 nomad（不再带 panda_desktop / nomad_android 的项目名），桌面与 Android
-    靠 os 字段区分，release/debug 靠 variant 区分；交付目录名再追加 -<序号>。
+    产品名固定 panda（不带 panda_desktop 的项目名）；桌面靠 os 字段区分，
+    release/debug 靠 variant 区分；交付目录名再追加 -<序号>。
     生产包额外带 -prod 后缀，避免与默认的测试包互相覆盖或清理。"""
-    name = (f"nomad-{identity['os']}-{identity['arch']}-"
+    name = (f"panda-{identity['os']}-{identity['arch']}-"
             f"{identity['version']}-{identity['variant']}")
     if identity.get('env', 'test') != 'test':
         name += f"-{identity['env']}"
@@ -1200,7 +1209,10 @@ def delivery_base(identity):
 def package(args, output, identity, *, source_root=None):
     keep = max(0, args.keep)
     if F.DRY_RUN:
-        F.log(f'(dry-run) 校验并打包 {output} -> {args.dist_dir}/{delivery_base(identity)}-<n>')
+        target = args.dist_dir / (delivery_base(identity) + '-<n>')
+        F.log(f'(dry-run) 校验并打包 {output} -> {target}')
+        if args.zip:
+            F.log(f'(dry-run) 创建 ZIP: {target}.zip')
         F.log('(dry-run) 清理残留（*.trash-*、.publish-*、.browser-package-*）'
               + (f'；同身份交付保留最近 {keep} 份' if keep else '；保留全部交付'))
         return
@@ -1216,7 +1228,7 @@ def package(args, output, identity, *, source_root=None):
                 root,
                 args, identity['os'], identity['arch'], identity['version']):
             F.err('浏览器构建后源码或内核交付已变化；请重新 build')
-        netdisk.validate_payload(root, args, identity['os'], identity['arch'], output)
+        netdisk.validate_payload(root, args, identity['os'], identity['arch'], output, 'panda_desktop')
     actual = {p.relative_to(output).as_posix(): digest(p) for p in output.rglob('*')
               if p.is_file() and p != stamp}
     if actual != manifest['files']:
@@ -1246,7 +1258,8 @@ def package(args, output, identity, *, source_root=None):
             for app in stage.glob('*.app'):
                 F.run(['codesign', '--verify', '--deep', '--strict', app])
                 if identity.get('project') == 'panda_desktop' and netdisk.enabled(args, 'mac', identity['arch']):
-                    netdisk.check_signed_mac_runtime(app, root / 'panda_desktop', identity['arch'])
+                    netdisk.check_signed_mac_runtime(app, root / 'panda_desktop', identity['arch'],
+                                                     'panda_desktop')
         (stage / 'SHA256SUMS.txt').write_text(
             ''.join(f'{hash_value}  {name}\n' for name, hash_value in sorted(actual.items())),
             encoding='utf-8')
@@ -1327,9 +1340,12 @@ def run(root, args, project, target_os, arches, version, actions):
         F.err('Android 请将内核交付接入 app/libs/kernel/<arch> 并更新 runtime-manifest.json；--delivery 用于 PC')
     # 环境由构建入口统一指定（默认 test），覆盖 start.sh 预设值；bundle / updater /
     # KernelHost 等嵌套 dotnet 进程都从环境变量继承，无需逐条传 -p。
-    # 注意 CLI 用 test/prod 命名产物目录，而 MSBuild 只接受 Test/Production，两者需显式映射。
+    # CLI 用 test/prod 命名产物目录，Panda 工程的配置值使用 test/production。
     env = 'prod' if getattr(args, 'env', 'test') == 'prod' else 'test'
-    os.environ['NomadApiEnvironment'] = 'Production' if env == 'prod' else 'test'
+    os.environ['BrowserApiEnvironment'] = 'production' if env == 'prod' else 'test'
+    # 品牌贯穿 WebUI 构建（vite outDir/brands）、Photon 打包（BROWSER_BRAND）与 MSBuild Profile。
+    os.environ['BROWSER_BRAND'] = 'panda'
+    os.environ['VITE_BRAND'] = 'panda'
     for arch in arches:
         identity = {'project': project, 'os': target_os, 'arch': arch, 'version': version,
                     'variant': args.variant, 'env': env}

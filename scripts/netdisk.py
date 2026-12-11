@@ -299,43 +299,46 @@ def validate_module(module, browser, target_os, arch, environment):
     return metadata
 
 
-def mac_module(app):
+def mac_module(app, browser='nomad_desktop'):
     """定位 macOS App 内的网盘模块根。
 
     签名会把 Contents/Resources/Modules/Netdisk 移进标准嵌套代码槽
-    Contents/PlugIns/NomadNetdisk.bundle/Contents/Resources；未经过签名的
-    旧布局仍保留在原路径。
+    Contents/PlugIns/<产品网盘>.bundle/Contents/Resources；旧布局仍保留在原路径。
     """
-    provider = app / 'Contents/PlugIns/NomadNetdisk.bundle/Contents/Resources'
+    bundle = 'PandaNetdisk.bundle' if browser == 'panda_desktop' else 'NomadNetdisk.bundle'
+    provider = app / 'Contents/PlugIns' / bundle / 'Contents/Resources'
     return provider if provider.is_dir() else app / 'Contents/Resources/Modules/Netdisk'
 
 
-def validate_payload(root, args, target_os, arch, output):
+def validate_payload(root, args, target_os, arch, output, browser='nomad_desktop'):
     if not enabled(args, target_os, arch):
         return
     if target_os == 'mac':
         apps = list(output.glob('*.app'))
         if len(apps) != 1:
             raise RuntimeError('Photon 交付要求唯一 macOS App')
-        module = mac_module(apps[0])
+        module = mac_module(apps[0], browser)
     else:
         module = output / 'Modules/Netdisk'
-    identity = source_identity(root, args, target_os, arch)
-    validate_module(module, root / 'nomad_desktop', target_os, arch, identity['environment'])
+    identity = source_identity(root, args, target_os, arch, browser)
+    validate_module(module, root / browser, target_os, arch, identity['environment'])
     if json.loads((module / 'source-pin.json').read_text(encoding='utf-8')) != identity:
         raise RuntimeError('Photon 交付与当前源码不一致，请重新 build')
 
 
-def check_signed_mac_runtime(app, browser, arch):
-    module = mac_module(app)
+def check_signed_mac_runtime(app, repo, arch, browser='nomad_desktop'):
+    module = mac_module(app, browser)
     metadata = json.loads((module / 'module.json').read_text(encoding='utf-8'))
     env = {key: os.environ[key] for key in ('PATH', 'LANG', 'TMPDIR') if key in os.environ}
     env['ELECTRON_RUN_AS_NODE'] = '1'
+    project, success = (('Browser.Avalonia', 'browser-netdisk-component-health:ok')
+                        if browser == 'panda_desktop' else
+                        ('NomadBrowser.Avalonia', 'nomad-netdisk-component-health:ok'))
     probe = subprocess.run([str(module / metadata['electron']),
-                            str(browser / 'NomadBrowser.Avalonia/UpdateHealth/NetdiskHealthProbe.cjs'),
+                            str(repo / project / 'UpdateHealth/NetdiskHealthProbe.cjs'),
                             str(module / metadata['application']), str(module / 'PhotonAdapter/raw-frames.node')],
                            cwd=module / metadata['workingDirectory'], env=env, capture_output=True, text=True, timeout=60)
-    if probe.returncode or probe.stdout.strip() != 'nomad-netdisk-component-health:ok':
+    if probe.returncode or probe.stdout.strip() != success:
         raise RuntimeError(f'签名后的 Photon {arch} 未通过 SQLite 和原生帧健康检查（exit {probe.returncode}）')
     F.log(f'签名后的 Photon 组件健康检查通过 (darwin/{arch})')
 

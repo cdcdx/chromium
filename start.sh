@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# 编译入口（macOS / Linux）
-# 用法: ./start.sh [arupa|nomad|panda|publish|all] [release|debug] [test|prod]
+# 编译入口（macOS / Linux / Windows Git Bash）
+# 用法: ./start.sh [arupa|nomad|panda|publish|all] [release|debug] [test|prod] [--dmg|--zip]
 set -euo pipefail
 
 # export NomadApiEnvironment=test
@@ -51,10 +51,25 @@ publish_arupa() {
     step 'arupa publish' arupa_desktop publish
 }
 
-build_nomad() {
-    local variant="$1" env_name="$2"
-    step "nomad build ($variant, $env_name)" nomad_desktop build --variant "$variant" --env "$env_name"
-    step "nomad package ($variant, $env_name)" nomad_desktop package --variant "$variant" --env "$env_name"
+build_browser() {
+    local product="$1" variant="$2" env_name="$3" format="$4"
+    if [[ "$format" == --dmg ]]; then
+        step "$product build + package DMG ($variant, $env_name)" "${product}_desktop" build package \
+            --variant "$variant" --env "$env_name" --dmg
+    else
+        step "$product build ($variant, $env_name)" "${product}_desktop" build --variant "$variant" --env "$env_name"
+        step "$product package ($variant, $env_name)" "${product}_desktop" package \
+            --variant "$variant" --env "$env_name" ${format:+"$format"}
+    fi
+}
+
+build_panda() {
+    local variant="$1" env_name="$2" format="$3"
+    if [[ "$(uname -s)" == Darwin ]]; then
+        python3 -B "$ROOT/scripts/package_panda_macos.py" --env "$env_name" ${format:+"$format"}
+    else
+        build_browser panda "$variant" "$env_name" "$format"
+    fi
 }
 
 # 与 build.py 的 choices 保持一致；非法值立刻报错，避免构建到一半才失败
@@ -80,16 +95,19 @@ check_env() {
 
 usage() {
     cat <<'EOF'
-用法: ./start.sh [命令] [构建配置] [后端环境]
+用法: ./start.sh [命令] [构建配置] [后端环境] [--dmg|--zip]
 
   arupa                            编译 + 打包 arupa 内核
-  nomad [release|debug] [test|prod] 编译 + 打包 nomad（默认 release + test）
-  panda [release|debug] [test|prod] 编译 + 打包 panda（默认 release + test）
+  nomad [release|debug] [test|prod] 编译 + 打包 Nomad（默认 release + test）
+  panda [release|debug] [test|prod] 编译 + 打包 Panda（默认 release + test，macOS 仅 release）
   publish                          推送 arupa 交付包
-  all [release|debug] [test|prod]   编译 arupa + nomad + panda（默认 release + test）
+  all [release|debug] [test|prod]   编译 Arupa、Nomad 和 Panda（默认 test，Panda 使用 release）
   help                             显示本帮助
 
 后端环境 prod 生成生产包（产物目录带 -prod）。
+Panda 的熊猫网盘随生产包交付。
+macOS 默认交付 .app；为 nomad、panda 或 all 指定 --dmg 可生成 DMG。
+Windows/Linux 默认交付目录；指定 --zip 同时生成 ZIP。
 EOF
 }
 
@@ -99,6 +117,44 @@ lower() {
     printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
 }
 
+parse_browser_args() {
+    local position=0 arg host_os
+    variant=release
+    env_name=test
+    package_format=''
+    for arg in "$@"; do
+        case "$arg" in
+            --dmg|--zip)
+                if [[ -n "$package_format" && "$package_format" != "$arg" ]]; then
+                    printf '[ERROR] --dmg 和 --zip 不能同时使用\n' >&2
+                    exit 1
+                fi
+                package_format="$arg"
+                ;;
+            -*) printf '[ERROR] 未知打包选项: %s\n' "$arg" >&2; exit 1 ;;
+            *)
+                case "$position" in
+                    0) variant="$(lower "${arg:-release}")" ;;
+                    1) env_name="$(lower "${arg:-test}")" ;;
+                    *) printf '[ERROR] 多余的打包参数: %s\n' "$arg" >&2; exit 1 ;;
+                esac
+                position=$((position + 1))
+                ;;
+        esac
+    done
+    host_os="$(uname -s)"
+    if [[ "$package_format" == --dmg && "$host_os" != Darwin ]]; then
+        printf '[ERROR] --dmg 仅用于 macOS 打包\n' >&2
+        exit 1
+    fi
+    if [[ "$package_format" == --zip && "$host_os" == Darwin ]]; then
+        printf '[ERROR] macOS 安装镜像请使用 --dmg；--zip 用于 Windows/Linux\n' >&2
+        exit 1
+    fi
+    check_variant "$variant"
+    check_env "$env_name"
+}
+
 cmd="$(lower "${1:-all}")"
 case "$cmd" in
     arupa)
@@ -106,35 +162,28 @@ case "$cmd" in
         build_arupa
         ;;
     nomad)
-        variant="$(lower "${2:-release}")"
-        env_name="$(lower "${3:-test}")"
-        check_variant "$variant"
-        check_env "$env_name"
+        parse_browser_args "${@:2}"
         acquire_build_lock
-        build_nomad "$variant" "$env_name"
+        build_browser nomad "$variant" "$env_name" "$package_format"
         ;;
     panda)
-        variant="$(lower "${2:-release}")"
-        env_name="$(lower "${3:-prod}")"
-        if [[ "$variant" != release || "$env_name" != prod ]]; then
-            printf '[ERROR] 熊猫网盘需要 Panda Release Production，请使用 bash start.sh panda release prod\n' >&2
+        parse_browser_args "${@:2}"
+        if [[ "$(uname -s)" == Darwin && "$variant" != release ]]; then
+            printf '[ERROR] Panda macOS 打包需要 release 配置\n' >&2
             exit 1
         fi
         acquire_build_lock
-        python3 -B "$ROOT/scripts/package_panda_macos.py"
+        build_panda "$variant" "$env_name" "$package_format"
         ;;
     publish)
         publish_arupa
         ;;
     all)
-        variant="$(lower "${2:-release}")"
-        env_name="$(lower "${3:-test}")"
-        check_variant "$variant"
-        check_env "$env_name"
+        parse_browser_args "${@:2}"
         acquire_build_lock
         build_arupa
-        build_nomad "$variant" "$env_name"
-        build_panda "$variant" "$env_name"
+        build_browser nomad "$variant" "$env_name" "$package_format"
+        build_panda release "$env_name" "$package_format"
         ;;
     help|-h|--help)
         usage

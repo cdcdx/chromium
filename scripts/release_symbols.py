@@ -20,9 +20,10 @@ def directory(output):
     return output.with_name(output.name + '-symbols')
 
 
-def separate(payload, destination):
+def separate(payload, destination, *, entrypoint='NomadBrowser.exe'):
+    binaries = {entrypoint: digest(payload / entrypoint)}
     destination.mkdir(parents=True)
-    files, binaries = {}, {'NomadBrowser.exe': digest(payload / 'NomadBrowser.exe')}
+    files = {}
     for source in sorted(payload.rglob('*')):
         if source.suffix.lower() != '.pdb' or not source.is_file():
             continue

@@ -121,6 +121,37 @@ class NomadTest(unittest.TestCase):
                 prune.assert_not_called()
                 self.assertTrue(previous.is_dir())
 
+    def test_macos_package_adds_dmg_to_the_delivery_checksums(self):
+        output, identity, provenance, binary = self.browser_package_fixture(self.root, 'mac')
+        self.args.dmg = True
+
+        def create(args, root, app, dmg, selected):
+            self.assertEqual(app.parent, dmg.parent)
+            self.assertEqual((app / 'Contents/MacOS/NomadBrowser').read_bytes(), b'browser fixture')
+            dmg.write_bytes(b'signed installer fixture')
+
+        with patch.object(nomad, 'desktop_provenance', return_value=provenance), \
+             patch.object(nomad, 'has_ditto', return_value=False), \
+             patch.object(nomad, 'build_nomad_dmg', side_effect=create) as build_dmg, \
+             patch.object(fetch, 'run'):
+            final = self.quiet(nomad.package, self.args, output, identity, source_root=self.root)
+        build_dmg.assert_called_once()
+        dmg = final / (final.name + '.dmg')
+        self.assertEqual((final / binary).read_bytes(), b'browser fixture')
+        self.assertIn(f'{nomad.digest(dmg)}  {dmg.name}', (final / 'SHA256SUMS.txt').read_text(encoding='utf-8'))
+        self.assertEqual(list(output.glob('*.dmg')), [])
+
+    def test_failed_dmg_does_not_publish_partial_delivery(self):
+        output, identity, provenance, _ = self.browser_package_fixture(self.root, 'mac')
+        self.args.dmg = True
+        with patch.object(nomad, 'desktop_provenance', return_value=provenance), \
+             patch.object(nomad, 'has_ditto', return_value=False), \
+             patch.object(nomad, 'build_nomad_dmg', side_effect=RuntimeError('DMG fixture failure')), \
+             patch.object(fetch, 'run'):
+            with self.assertRaisesRegex(RuntimeError, 'DMG fixture failure'):
+                self.quiet(nomad.package, self.args, output, identity, source_root=self.root)
+        self.assertFalse(any(self.args.dist_dir.glob('nomad-*')))
+
     def test_linux_sandbox_installer_is_fail_closed(self):
         script = nomad.LINUX_SANDBOX_INSTALLER
         self.assertIn('chown root:root "$HELPER"', script)

@@ -16,36 +16,113 @@ class PandaStartTest(unittest.TestCase):
         shutil.copyfile(Path(__file__).resolve().parents[1] / 'start.sh', self.root / 'start.sh')
         scripts = self.root / 'scripts'
         scripts.mkdir()
+        (self.root / 'one.sh').write_text('printf "%s\\n" "$*" >> "$(dirname "$0")/steps"\n', encoding='utf-8')
+        tools = self.root / 'bin'
+        tools.mkdir()
+        uname = tools / 'uname'
+        uname.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$TEST_BUILD_HOST"\n', encoding='utf-8')
+        uname.chmod(0o755)
         (scripts / 'package_panda_macos.py').write_text(
             'from pathlib import Path\n'
             'import os, sys\n'
             'root = Path(__file__).resolve().parents[1]\n'
             'assert (root / "out/.build.lock/pid").is_file()\n'
-            '(root / "packager-called").touch()\n'
+            '(root / "packager-called").write_text(" ".join(sys.argv[1:]))\n'
             'sys.exit(int(os.environ.get("PANDA_TEST_EXIT", "0")))\n', encoding='utf-8')
-        self.env = {**os.environ, 'PATH': str(Path(sys.executable).parent) + os.pathsep + os.environ['PATH']}
+        self.env = {**os.environ, 'PATH': os.pathsep.join((str(tools), str(Path(sys.executable).parent), os.environ['PATH']))}
 
-    def start(self, *args, exit_code=0):
-        return subprocess.run(['bash', str(self.root / 'start.sh'), 'panda', *args],
-                              env={**self.env, 'PANDA_TEST_EXIT': str(exit_code)}, capture_output=True, text=True)
+    def start(self, *args, product='panda', host='Darwin', exit_code=0):
+        return subprocess.run(['bash', str(self.root / 'start.sh'), product, *args],
+                              env={**self.env, 'PANDA_TEST_EXIT': str(exit_code), 'TEST_BUILD_HOST': host},
+                              capture_output=True, text=True)
 
-    def test_default_starts_the_production_packager_and_cleans_lock(self):
+    def test_default_starts_the_test_packager_and_cleans_lock(self):
         result = self.start()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.root / 'packager-called').is_file())
+        self.assertEqual((self.root / 'packager-called').read_text(), '--env test')
         self.assertFalse((self.root / 'out/.build.lock').exists())
 
     def test_explicit_production_propagates_the_packager_exit_code(self):
         result = self.start('release', 'prod', exit_code=17)
         self.assertEqual(result.returncode, 17, result.stderr)
-        self.assertTrue((self.root / 'packager-called').is_file())
+        self.assertEqual((self.root / 'packager-called').read_text(), '--env prod')
         self.assertFalse((self.root / 'out/.build.lock').exists())
 
-    def test_unsupported_environment_or_configuration_stops_before_build(self):
-        for args in [('release', 'test'), ('debug', 'prod')]:
-            with self.subTest(args=args):
-                result = self.start(*args)
+    def test_macos_panda_requires_release_configuration(self):
+        result = self.start('debug', 'prod')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('需要 release', result.stderr)
+        self.assertFalse((self.root / 'packager-called').exists())
+        self.assertFalse((self.root / 'out/.build.lock').exists())
+
+    def test_nomad_on_macos_requests_dmg_from_the_same_build(self):
+        result = self.start('--dmg', product='nomad')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / 'steps').read_text().splitlines(), [
+            'build nomad_desktop build package --variant release --env test --dmg',
+        ])
+
+    def test_nomad_on_macos_defaults_to_app(self):
+        result = self.start(product='nomad')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / 'steps').read_text().splitlines(), [
+            'build nomad_desktop build --variant release --env test',
+            'build nomad_desktop package --variant release --env test',
+        ])
+
+    def test_panda_on_macos_forwards_explicit_dmg(self):
+        result = self.start('release', '--dmg', 'prod')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / 'packager-called').read_text(), '--env prod --dmg')
+
+    def test_nomad_on_linux_keeps_the_platform_package(self):
+        result = self.start('release', 'prod', product='nomad', host='Linux')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / 'steps').read_text().splitlines(), [
+            'build nomad_desktop build --variant release --env prod',
+            'build nomad_desktop package --variant release --env prod',
+        ])
+
+    def test_panda_defaults_to_test_delivery_directory(self):
+        for host in ('Linux', 'MINGW64_NT-10.0'):
+            with self.subTest(host=host):
+                steps = self.root / 'steps'
+                steps.unlink(missing_ok=True)
+                result = self.start(host=host)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(steps.read_text().splitlines(), [
+                    'build panda_desktop build --variant release --env test',
+                    'build panda_desktop package --variant release --env test',
+                ])
+
+    def test_zip_only_changes_packaging_of_either_product(self):
+        for host in ('Linux', 'MINGW64_NT-10.0'):
+            for product in ('nomad', 'panda'):
+                with self.subTest(host=host, product=product):
+                    steps = self.root / 'steps'
+                    steps.unlink(missing_ok=True)
+                    result = self.start('release', 'prod', '--zip', product=product, host=host)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(steps.read_text().splitlines(), [
+                        f'build {product}_desktop build --variant release --env prod',
+                        f'build {product}_desktop package --variant release --env prod --zip',
+                    ])
+
+    def test_archive_flags_stop_on_the_wrong_platform(self):
+        for host, flag in (('Linux', '--dmg'), ('Darwin', '--zip')):
+            with self.subTest(host=host, flag=flag):
+                result = self.start(flag, product='nomad', host=host)
                 self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertIn('panda release prod', result.stderr)
-                self.assertFalse((self.root / 'packager-called').exists())
-                self.assertFalse((self.root / 'out/.build.lock').exists())
+                self.assertFalse((self.root / 'steps').exists())
+
+    def test_all_on_macos_shares_the_selected_environment(self):
+        for args, selected in [((), 'test'), (('release', 'prod'), 'prod')]:
+            with self.subTest(selected=selected):
+                steps = self.root / 'steps'
+                steps.unlink(missing_ok=True)
+                result = self.start(*args, '--dmg', product='all')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f'build nomad_desktop build package --variant release --env {selected} --dmg',
+                              steps.read_text().splitlines())
+                self.assertEqual((self.root / 'packager-called').read_text(), f'--env {selected} --dmg')

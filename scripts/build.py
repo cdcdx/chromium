@@ -27,7 +27,7 @@ from platforms import MATRIX, normalize_os, architectures, host_for
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src"
-ALIASES = {"desktop": "arupa_desktop", "android": "arupa_android"}
+ALIASES = {"desktop": "arupa_desktop", "android": "arupa_android", "panda": "panda_desktop"}
 # 动作的真实执行次序（actions 本身是集合，日志里要靠这个顺序才读得出计划）。
 ACTIONS_ORDER = ("gen", "build", "package", "publish")
 
@@ -35,7 +35,7 @@ ACTIONS_ORDER = ("gen", "build", "package", "publish")
 
 def build_parser():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("project", choices=("arupa_desktop", "arupa_android", "nomad_desktop", "nomad_android", "desktop", "android"))
+    p.add_argument("project", choices=("arupa_desktop", "arupa_android", "nomad_desktop", "nomad_android", "panda_desktop", *ALIASES))
     p.add_argument("actions", nargs="*", help="gen / build / package / publish / all（默认 all；浏览器仅 build + package；publish 仅内核）")
     p.add_argument("--os", type=normalize_os, choices=tuple(MATRIX), default="")
     p.add_argument("--args", type=Path, help="build 目录内的 GN 配置；默认 build/<os>/args.gn")
@@ -46,8 +46,8 @@ def build_parser():
     p.add_argument("--env", choices=("test", "prod"), default="test",
                    help="浏览器后端环境：test 编译测试包（默认），prod 编译生产包；产物目录会加 -prod 后缀")
     p.add_argument("--no-web", action="store_true", help="PC 浏览器复用已有 WebUI 资源")
-    p.add_argument("--photon-source", type=Path, help="Nomad 网盘源码目录；默认 photon-desktop-nomad")
-    p.add_argument("--no-netdisk", action="store_true", help="显式构建不含网盘的浏览器；默认随包构建 Photon 网盘")
+    p.add_argument("--photon-source", type=Path, help="网盘源码目录；默认按产品选择 photon-desktop-nomad 或 photon-desktop-panda")
+    p.add_argument("--no-netdisk", action="store_true", help="构建不含网盘的浏览器；Panda 测试包自动跳过网盘")
     p.add_argument("-y", "--yes", action="store_true", help="发现其它编译进程时自动关闭而不逐一确认")
     p.add_argument("--dotnet", help="PC 浏览器的 dotnet 可执行文件；默认 dotnet_path 配置或 PATH")
     p.add_argument("--nuget-config", type=Path, help="PC 构建使用的 NuGet 配置；默认 build/nuget.config（官方 v3 源）")
@@ -56,6 +56,7 @@ def build_parser():
     p.add_argument("--link", "--mode", choices=("static", "dynamic"), default="static")
     p.add_argument("--jobs", "-j", type=int, default=None, help="并发任务数；Ninja 默认按 CPU/内存自动计算；显式指定可覆盖")
     p.add_argument("--zip", action="store_true", help="打包时额外生成 zip")
+    p.add_argument("--dmg", action="store_true", help="macOS 打包时额外生成 DMG")
     p.add_argument("--num", type=int, default=None, help="交付序号（默认自动递增）")
     p.add_argument("--keep", type=int, default=2, help="package保留的交付份数，默认 2（含本次），0 = 保留全部、只清残留")
     p.add_argument("--dist-dir", type=Path, default=ROOT / "dist")
@@ -480,14 +481,20 @@ def main(argv=None):
     F.DRY_RUN = args.dry_run
     project = ALIASES.get(args.project, args.project)
     # 浏览器工程与内核工程按前缀区分：arupa_* 是内核，nomad_* 是浏览器外壳。
-    is_browser = project in ("nomad_desktop", "nomad_android")
+    is_browser = project in ("nomad_desktop", "nomad_android", "panda_desktop")
     is_android = project in ("arupa_android", "nomad_android")
     if args.env == "prod" and not is_browser:
-        p.error("--env 仅用于 nomad_* 浏览器工程")
+        p.error("--env 仅用于浏览器工程")
     target_os = args.os or ("android" if is_android else F.HOST_OS)
     target_os = normalize_os(target_os)
     if target_os not in MATRIX or is_android != (target_os == "android"):
         p.error("桌面项目仅支持 win/mac/linux；Android 项目仅支持 android")
+    if project == "panda_desktop":
+        if target_os == "mac":
+            p.error("Panda macOS 请使用 bash start.sh panda [release] [test|prod] [--dmg]")
+        if args.env == "test" and not args.no_netdisk:
+            F.log("Panda 测试包跳过熊猫网盘；网盘随生产包交付")
+            args.no_netdisk = True
     machine = (os.environ.get("PROCESSOR_ARCHITEW6432") if F.HOST_OS == "win" else None) or platform.machine()
     host_cpu = {"aarch64": "arm64", "amd64": "x64", "x86_64": "x64", "i386": "x86", "i686": "x86"}.get(machine.lower(), machine.lower())
     arch = args.arch or ("all" if project == "arupa_android" else "arm64" if is_android else host_cpu)
@@ -504,6 +511,8 @@ def main(argv=None):
         actions = {"build", "package"} if is_browser else {"gen", "build", "package"}
     if "publish" in actions and is_browser:
         p.error("publish 仅支持内核交付（arupa_desktop / arupa_android）")
+    if args.dmg and (project != "nomad_desktop" or target_os != "mac" or "package" not in actions):
+        p.error("--dmg 仅用于 Nomad macOS package")
     if args.link == "dynamic" and (is_browser or target_os == "android" or "package" in actions):
         p.error("Android、浏览器和交付打包仅支持 static；arupa_desktop dynamic 可执行 gen/build")
     if (args.jobs is not None and args.jobs < 1) or (args.num is not None and args.num < 1):
@@ -535,10 +544,13 @@ def main(argv=None):
         # prepare_mac_toolchain() 之前提前 return，导致普通 `build.sh nomad_desktop`
         # 沿用系统 xcode-select/CommandLineTools 的混合环境：swiftc 与 SDK 版本不一致。
         # 在进入 Nomad 后端前统一选择完整 Xcode，并把 DEVELOPER_DIR 传给 dotnet/MSBuild。
-        if target_os == "mac" and "build" in actions:
+        if target_os == "mac" and ("build" in actions or args.dmg):
             prepare_mac_toolchain(F.load_config())
-        import nomad
-        nomad.run(ROOT, args, project, target_os, arches, version, actions)
+        if project == "panda_desktop":
+            import panda as backend
+        else:
+            import nomad as backend
+        backend.run(ROOT, args, project, target_os, arches, version, actions)
         F.log("浏览器构建计划完成（未执行）" if args.dry_run else "浏览器构建流程完成")
         return 0
     if "package" in actions and not args.dry_run:
