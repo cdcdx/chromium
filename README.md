@@ -376,9 +376,9 @@ WebUI 依赖安装用 `npm ci`/`npm install`（有 lockfile 时优先 `ci`），
 `--ver` 在浏览器命令中表示消费的内核版本，可在没有 Chromium 源码时显式指定。
 默认 Release；`--variant debug` 可切换。默认构建 WebUI，`--no-web` 复用已有资源，资源缺失会报错。
 
-Windows/Linux x64 和 macOS ARM64/x64 默认同时构建、打包 Photon 网盘。源码默认读取同级
-`photon-desktop` 的当前工作区，需使用实现浏览器嵌入认证的 `feature/embed-brower` 分支；
-也可通过 `--photon-source /path/to/photon-desktop` 指定独立工作区。需要 Node.js 22+、pnpm，
+Nomad 在 Windows/Linux x64 和 macOS ARM64/x64 默认同时构建、打包 Photon 网盘。源码默认读取
+`photon-desktop-nomad` 工作区的 `feature/embed-brower` 分支；可通过
+`--photon-source /path/to/photon-desktop-nomad` 指定独立工作区。需要 Node.js 22+、pnpm，
 以及 Photon 私有依赖的安装权限（沿用源码目录的 `.npmrc`，该文件不会进入交付包）。
 Windows 还需 Visual C++ 构建工具和 Python 以编译原生帧适配器；Node-API 头文件会自动缓存。
 macOS 需要目标架构的 Node.js 和 Node-API 头文件，以及 Xcode。打包会实际启动随包 Electron，检查 SQLite 和原生帧适配器。
@@ -394,6 +394,11 @@ Photon 源码目录下的 `.env.production.local`。只有 Photon 的生产编�
 `--no-web` 仅跳过 WebUI，不跳过网盘；如需纯浏览器包，显式使用 `--no-netdisk`。
 Linux 使用原生 Node-API 出帧桥、共享内存和 Unix socket，构建需要 C++20 编译器及 Node-API 头文件（如 libnode-dev，或设置 NODE_API_INCLUDE_DIR）。
 Electron/播放器的动态库优先从模块自身目录加载。其他未列出的架构保留纯浏览器打包行为。
+Panda 使用 `photon-desktop-panda` 的 `feat/browser-embedded` 分支。该网盘只提供生产嵌入构建。
+在 macOS 上运行 `bash start.sh panda release prod`，构建 Panda 和熊猫网盘并生成 DMG，
+产物位于 `dist/panda-mac-<架构>-release-prod/<时间>/panda/`。
+也可在目标平台运行 `python3 scripts/netdisk.py panda_desktop out/panda-netdisk --env prod`，
+单独构建交给平台打包器的网盘模块。构建需要熊猫网盘的生产客服配置与私有 npm 依赖权限。
 网盘与播放器使用同一份 Electron 可执行文件，播放器保持独立进程，并通过运行时参数设置名称、图标和窗口身份。
 Windows Release 会将 PDB 移出安装目录，打包时另产 `<交付名>.symbols.zip`，其中清单记录符号及匹配二进制的摘要；Debug 包保留原有符号布局。
 macOS/Linux Release 会在私有暂存目录分离 Arupa 内核的离线符号，保留完整原始镜像到同名 `.symbols.zip`；校验导出接口、运行时节及 UUID/Build ID 一致后才替换，macOS 随后重新签名。SDK 输入不变，符号包绑定最终交付清单，不应随安装包分发给用户。

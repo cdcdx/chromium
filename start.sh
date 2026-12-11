@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# 编译入口（macOS / Linux）—— 与 start.ps1 功能一一对应，仅转发到 build.sh
-# 用法: ./start.sh [arupa|nomad|publish|all] [release|debug] [test|prod]
+# 编译入口（macOS / Linux）
+# 用法: ./start.sh [arupa|nomad|panda|publish|all] [release|debug] [test|prod]
 set -euo pipefail
 
 # export NomadApiEnvironment=test
@@ -84,11 +84,12 @@ usage() {
 
   arupa                            编译 + 打包 arupa 内核
   nomad [release|debug] [test|prod] 编译 + 打包 nomad（默认 release + test）
+  panda [release|debug] [test|prod] 编译 + 打包 panda（默认 release + test）
   publish                          推送 arupa 交付包
-  all [release|debug] [test|prod]   编译 arupa + nomad（默认 release + test）
+  all [release|debug] [test|prod]   编译 arupa + nomad + panda（默认 release + test）
   help                             显示本帮助
 
-后端环境 prod 会以 --env prod 传递，生成生产包（产物目录带 -prod 后缀）。
+后端环境 prod 生成生产包（产物目录带 -prod）。
 EOF
 }
 
@@ -112,6 +113,16 @@ case "$cmd" in
         acquire_build_lock
         build_nomad "$variant" "$env_name"
         ;;
+    panda)
+        variant="$(lower "${2:-release}")"
+        env_name="$(lower "${3:-prod}")"
+        if [[ "$variant" != release || "$env_name" != prod ]]; then
+            printf '[ERROR] 熊猫网盘需要 Panda Release Production，请使用 bash start.sh panda release prod\n' >&2
+            exit 1
+        fi
+        acquire_build_lock
+        python3 -B "$ROOT/scripts/package_panda_macos.py"
+        ;;
     publish)
         publish_arupa
         ;;
@@ -123,6 +134,7 @@ case "$cmd" in
         acquire_build_lock
         build_arupa
         build_nomad "$variant" "$env_name"
+        build_panda "$variant" "$env_name"
         ;;
     help|-h|--help)
         usage

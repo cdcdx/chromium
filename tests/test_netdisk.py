@@ -18,7 +18,7 @@ class NetdiskTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix='Photon packaging ')
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
         self.args = build.build_parser().parse_args(['nomad_desktop', '--no-web'])
 
     def write(self, relative, contents='fixture'):
@@ -28,11 +28,11 @@ class NetdiskTest(unittest.TestCase):
         return path
 
     def source(self):
-        source = self.root / 'photon-desktop'
-        self.write('photon-desktop/package.json', '{"version":"1.1.6"}')
-        self.write('photon-desktop/src/main/embedded/runtime.ts')
-        self.write('photon-desktop/.npmrc', 'private-token=not-a-runtime-file')
-        self.write('photon-desktop/.env.production.local', 'VITE_AD_APP_KEY=excluded-fixture')
+        source = self.root / 'photon-desktop-nomad'
+        self.write('photon-desktop-nomad/package.json', '{"version":"1.1.6"}')
+        self.write('photon-desktop-nomad/src/main/embedded/runtime.ts')
+        self.write('photon-desktop-nomad/.npmrc', 'private-token=not-a-runtime-file')
+        self.write('photon-desktop-nomad/.env.production.local', 'VITE_AD_APP_KEY=excluded-fixture')
         for args in (['init', '-q'], ['add', '.'],
                      ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'fixture']):
             subprocess.run(['git', '-C', str(source), *args], check=True, capture_output=True)
@@ -73,15 +73,25 @@ class NetdiskTest(unittest.TestCase):
         self.assertEqual(netdisk.source_identity(self.root, self.args, 'win', 'x64')['reason'], 'disabled')
         self.assertEqual(netdisk.source_identity(self.root, self.args, 'mac', 'x64')['reason'], 'disabled')
 
+    def test_browser_sources_are_separate_and_panda_is_production_only(self):
+        self.assertEqual(netdisk.source_directory(self.root, self.args), self.root / 'photon-desktop-nomad')
+        self.assertEqual(netdisk.source_directory(self.root, self.args, 'panda_desktop'),
+                         self.root / 'photon-desktop-panda')
+        with self.assertRaisesRegex(RuntimeError, '只提供生产内嵌'):
+            netdisk.source_identity(self.root, self.args, 'linux', 'x64', 'panda_desktop')
+        self.args.photon_source = self.root / 'custom-checkout'
+        self.assertEqual(netdisk.source_directory(self.root, self.args, 'panda_desktop'),
+                         self.args.photon_source)
+
     def test_source_pin_detects_edits_and_environment_but_excludes_credentials(self):
         self.source()
         initial = netdisk.source_identity(self.root, self.args, 'win', 'x64')
         self.assertEqual(initial['environment'], 'sit')
-        self.write('photon-desktop/.npmrc', 'private-token=replaced')
-        self.write('photon-desktop/.env.production.local', 'VITE_AD_APP_KEY=changed-fixture')
+        self.write('photon-desktop-nomad/.npmrc', 'private-token=replaced')
+        self.write('photon-desktop-nomad/.env.production.local', 'VITE_AD_APP_KEY=changed-fixture')
         self.assertEqual(initial, netdisk.source_identity(self.root, self.args, 'win', 'x64'))
-        self.assertNotIn('.env.production.local', netdisk.source_files(self.root / 'photon-desktop'))
-        self.write('photon-desktop/src/main/embedded/runtime.ts', 'changed source')
+        self.assertNotIn('.env.production.local', netdisk.source_files(self.root / 'photon-desktop-nomad'))
+        self.write('photon-desktop-nomad/src/main/embedded/runtime.ts', 'changed source')
         edited = netdisk.source_identity(self.root, self.args, 'win', 'x64')
         self.assertNotEqual(initial['sourceSha256'], edited['sourceSha256'])
         self.assertEqual(initial['commit'], edited['commit'])
@@ -106,7 +116,7 @@ class NetdiskTest(unittest.TestCase):
     def test_production_monitoring_gets_only_selected_credentials(self):
         node = shutil.which('node')
         source = self.source()
-        self.write('photon-desktop/.env.production.local',
+        self.write('photon-desktop-nomad/.env.production.local',
                    'VITE_AD_APP_KEY="file # advertisement"\nMAIN_VITE_CUSTOMER_SECRET=file-customer\n'
                    'VITE_API_BASE_URL=https://wrong.invalid\nUNRELATED=ignored\n')
         inherited = {'VITE_AD_APP_KEY': ' shell-advertisement ', 'VITE_API_BASE_URL': 'https://wrong.invalid',
@@ -125,12 +135,22 @@ class NetdiskTest(unittest.TestCase):
 
     def test_dependency_cache_requires_current_pnpm_lock(self):
         source = self.source()
-        self.write('photon-desktop/pnpm-lock.yaml', 'current: lock\n')
+        self.write('photon-desktop-nomad/pnpm-lock.yaml', 'current: lock\n')
         self.assertFalse(netdisk.installed_dependencies_match_lockfile(source))
-        self.write('photon-desktop/node_modules/.pnpm/lock.yaml', 'old: lock\n')
+        self.write('photon-desktop-nomad/node_modules/.pnpm/lock.yaml', 'old: lock\n')
         self.assertFalse(netdisk.installed_dependencies_match_lockfile(source))
-        self.write('photon-desktop/node_modules/.pnpm/lock.yaml').write_bytes(b'current: lock\r\n')
+        self.write('photon-desktop-nomad/node_modules/.pnpm/lock.yaml').write_bytes(b'current: lock\r\n')
         self.assertTrue(netdisk.installed_dependencies_match_lockfile(source))
+
+    def test_windows_native_build_uses_the_inherited_node_gyp(self):
+        gyp = self.write('recent node-gyp/bin/node-gyp.js')
+        env = {'NPM_CONFIG_NODE_GYP': str(gyp)}
+        with patch.object(netdisk.subprocess, 'check_output', return_value='{"version":"22.22.0","gyp":"unused"}'), \
+             patch.object(netdisk, 'run') as run:
+            netdisk.prepare_native_tools('node', 'win', self.root, self.root, env)
+        self.assertEqual(env['npm_config_node_gyp'], str(gyp))
+        self.assertNotIn('NPM_CONFIG_NODE_GYP', env)
+        self.assertEqual(run.call_args.args[0][1], str(gyp))
 
     def test_embedded_profile_uses_selected_browser_account_origin(self):
         self.module()
@@ -205,6 +225,6 @@ class NetdiskTest(unittest.TestCase):
         pin = output / 'Modules/Netdisk/source-pin.json'
         pin.write_text(json.dumps(netdisk.source_identity(self.root, self.args, 'win', 'x64')))
         netdisk.validate_payload(self.root, self.args, 'win', 'x64', output)
-        self.write('photon-desktop/src/main/embedded/runtime.ts', 'edited after build')
+        self.write('photon-desktop-nomad/src/main/embedded/runtime.ts', 'edited after build')
         with self.assertRaisesRegex(RuntimeError, '源码不一致'):
             netdisk.validate_payload(self.root, self.args, 'win', 'x64', output)

@@ -1,6 +1,7 @@
 """Build the browser-owned Photon module from a local, isolated source snapshot."""
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -8,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import xml.etree.ElementTree as ET
 
 import fetch as F
@@ -15,6 +17,7 @@ from apple_tools import xcode_directory
 
 
 SUPPORTED = {('win', 'x64'), ('mac', 'arm64'), ('mac', 'x64'), ('linux', 'x64')}
+PHOTON_SOURCES = {'nomad_desktop': 'photon-desktop-nomad', 'panda_desktop': 'photon-desktop-panda'}
 PRODUCTION_LOCAL = '.env.production.local'
 PRODUCTION_BUILD_KEYS = ('VITE_AD_APP_KEY', 'MAIN_VITE_CUSTOMER_SECRET')
 EXCLUDED_SOURCE = {'.npmrc', PRODUCTION_LOCAL}
@@ -24,8 +27,8 @@ def enabled(args, target_os, arch):
     return not getattr(args, 'no_netdisk', False) and (target_os, arch) in SUPPORTED
 
 
-def source_directory(root, args):
-    return Path(getattr(args, 'photon_source', None) or root / 'photon-desktop').expanduser().resolve()
+def source_directory(root, args, browser='nomad_desktop'):
+    return Path(getattr(args, 'photon_source', None) or root / PHOTON_SOURCES[browser]).expanduser().resolve()
 
 
 def source_files(source):
@@ -38,12 +41,15 @@ def source_files(source):
     return [name for name in names if name not in EXCLUDED_SOURCE and not name.startswith('.git/')]
 
 
-def source_identity(root, args, target_os, arch):
+def source_identity(root, args, target_os, arch, browser='nomad_desktop'):
     if not enabled(args, target_os, arch):
         return {'enabled': False, 'reason': 'disabled' if getattr(args, 'no_netdisk', False) else 'unsupported-target'}
-    source = source_directory(root, args)
+    environment = 'production' if getattr(args, 'env', 'test') == 'prod' else 'sit'
+    if browser == 'panda_desktop' and environment != 'production':
+        raise RuntimeError('熊猫网盘只提供生产内嵌构建，请使用 --env prod')
+    source = source_directory(root, args, browser)
     if not (source / 'package.json').is_file():
-        raise RuntimeError(f'缺少 Photon 源码: {source}；请准备 photon-desktop，或使用 --photon-source 指定；纯浏览器构建可显式 --no-netdisk')
+        raise RuntimeError(f'缺少 Photon 源码: {source}；请准备 {PHOTON_SOURCES[browser]}，或使用 --photon-source 指定；纯浏览器构建可显式 --no-netdisk')
     head = subprocess.run(['git', '-C', str(source), 'rev-parse', 'HEAD'],
                           capture_output=True, text=True, check=True).stdout.strip()
     digest = hashlib.sha256()
@@ -53,21 +59,23 @@ def source_identity(root, args, target_os, arch):
         digest.update(path.read_bytes() if path.is_file() else b'<deleted>')
         digest.update(b'\0')
     return {'enabled': True, 'commit': head, 'sourceSha256': digest.hexdigest(),
-            'environment': 'production' if getattr(args, 'env', 'test') == 'prod' else 'sit',
+            'environment': environment,
             'version': json.loads((source / 'package.json').read_text(encoding='utf-8'))['version']}
 
 
-def child_environment(source, scratch, identity):
+def child_environment(source, scratch, identity, browser='nomad_desktop'):
     env = {key: value for key, value in os.environ.items()
            if key not in PRODUCTION_BUILD_KEYS
-           and not key.startswith(('VITE_', 'PHOTON_INSTALLER_', 'NOMAD_PHOTON_'))}
+           and not key.startswith(('VITE_', 'PHOTON_INSTALLER_', 'NOMAD_PHOTON_', 'BROWSER_PHOTON_'))
+           and key != 'PANDA_BUILD_TARGET'}
     # Never let standalone installer configuration or inherited endpoints change
     # the embedded environment. Keep private registry configuration outside staging.
     env.pop('ELECTRON_RUN_AS_NODE', None)
     env['HUSKY'] = '0'
     env['GIT_CEILING_DIRECTORIES'] = str(scratch)
-    env['VITE_SENTRY_RELEASE'] = f"photon-desktop@{identity['version']}+{identity['commit'][:12]}-embedded-{identity['environment']}-{identity['sourceSha256'][:12]}"
-    if (source / '.npmrc').is_file():
+    product = 'panda-cloud-desktop' if browser == 'panda_desktop' else 'photon-desktop'
+    env['VITE_SENTRY_RELEASE'] = f"{product}@{identity['version']}+{identity['commit'][:12]}-embedded-{identity['environment']}-{identity['sourceSha256'][:12]}"
+    if (source / '.npmrc').is_file() and browser != 'panda_desktop':
         env['NPM_CONFIG_USERCONFIG'] = str(source / '.npmrc')
     return env
 
@@ -122,7 +130,10 @@ def prepare_native_tools(node, target_os, root, cwd, env):
     # headers rather than requiring each developer to prepare node.lib by hand.
     info = json.loads(subprocess.check_output([node, '-e',
         "const p=require('node:path');console.log(JSON.stringify({version:process.versions.node,gyp:p.join(p.dirname(process.execPath),'node_modules/npm/node_modules/node-gyp/bin/node-gyp.js')}))"], text=True))
-    gyp = env.get('npm_config_node_gyp') or info['gyp']
+    # Windows normalizes inherited environment keys to uppercase. Remove that
+    # entry before passing the selected path to Node to avoid duplicate names.
+    inherited_gyp = env.pop('NPM_CONFIG_NODE_GYP', None)
+    gyp = env.get('npm_config_node_gyp') or inherited_gyp or info['gyp']
     if not Path(gyp).is_file():
         raise RuntimeError('Photon 原生帧适配器需要 node-gyp，请安装完整 Node.js/npm 或设置 npm_config_node_gyp')
     cache = root / '.tools/photon-node-headers'
@@ -139,7 +150,8 @@ def installed_dependencies_match_lockfile(source):
 
 def browser_account_origin(browser, environment):
     config = ET.parse(browser / 'Config/RemoteEnvironments.props')
-    property_name = 'NomadProductionDomain' if environment == 'production' else 'NomadTestDomain'
+    prefix = 'Browser' if browser.name == 'panda_desktop' else 'Nomad'
+    property_name = prefix + ('ProductionDomain' if environment == 'production' else 'TestDomain')
     return config.findtext(f'.//{property_name}', default='').strip()
 
 
@@ -169,19 +181,22 @@ def reusable_mac_dependencies(source, arch):
     return True
 
 
-def prepare(root, args, target_os, arch, scratch):
+def prepare(root, args, target_os, arch, scratch, browser='nomad_desktop'):
     if not enabled(args, target_os, arch):
         if not getattr(args, 'no_netdisk', False):
             F.log(f'当前 Photon 嵌入模块不支持 {target_os}/{arch}，按现有浏览器能力构建')
         return None
-    source = source_directory(root, args)
+    source = source_directory(root, args, browser)
     if F.DRY_RUN:
         F.log(f'(dry-run) 隔离构建 Photon {source}，环境 {"production" if args.env == "prod" else "sit"}，组装 Modules/Netdisk（{target_os}/{arch}）')
         return scratch / 'Netdisk'
-    identity = source_identity(root, args, target_os, arch)
-    browser = root / 'nomad_desktop'
+    identity = source_identity(root, args, target_os, arch, browser)
+    browser_root = root / browser
+    panda = browser == 'panda_desktop'
     if not (source / 'src/main/embedded/runtime.ts').is_file():
-        raise RuntimeError('Photon 源码缺少浏览器嵌入认证；请使用 feature/embed-brower 分支，通过 --photon-source 指定')
+        raise RuntimeError(f'{source} 缺少浏览器嵌入认证，请检查 {PHOTON_SOURCES[browser]} 的嵌入分支')
+    if panda and not (source / 'scripts/embedded/build.mjs').is_file():
+        raise RuntimeError('熊猫网盘源码缺少生产内嵌构建入口，请使用 feat/browser-embedded 分支')
     node = shutil.which('node')
     if not node or not shutil.which('pnpm'):
         raise RuntimeError('Photon 构建需要 Node.js 22+ 和 pnpm，请先安装构建工具')
@@ -201,8 +216,14 @@ def prepare(root, args, target_os, arch, scratch):
         destination = snapshot / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(original, destination)
-    pin_embedded_account_profile(snapshot, browser, identity['environment'])
-    env = child_environment(source, scratch, identity)
+    if panda:
+        # Preserve the tracked registry configuration and let pnpm read its usual
+        # user-level credentials. The snapshot and its .npmrc stay out of Netdisk.
+        npmrc = subprocess.check_output(['git', '-C', str(source), 'show', 'HEAD:.npmrc'])
+        (snapshot / '.npmrc').write_bytes(npmrc)
+    else:
+        pin_embedded_account_profile(snapshot, browser_root, identity['environment'])
+    env = child_environment(source, scratch, identity, browser)
     if target_os == 'mac':
         env.update(npm_config_arch=arch, npm_config_platform='darwin')
     same_lock = installed_dependencies_match_lockfile(source)
@@ -225,18 +246,22 @@ def prepare(root, args, target_os, arch, scratch):
     if not (snapshot / 'node_modules/electron/dist' / executable).is_file():
         raise RuntimeError('Electron 安装未生成目标平台运行文件，请检查下载配置')
     build_env = monitoring_environment(node, source, identity['environment'], env)
-    run([node, snapshot / 'scripts/build-monitoring.mjs', identity['environment']], snapshot, build_env,
+    command = [node, snapshot / 'scripts/embedded/build.mjs'] if panda else [
+        node, snapshot / 'scripts/build-monitoring.mjs', identity['environment']]
+    run(command, snapshot, build_env,
         '构建 Photon 网盘（' + identity['environment'] + '）')
     # Reuse the same staging, authentication and native dependency gates as CI.
-    stage = browser / 'Scripts/experiments/PhotonPackage/stage-runtime.mjs'
-    env['NOMAD_PHOTON_TARGET_ARCH'] = arch
+    stage = browser_root / 'Scripts/experiments/PhotonPackage/stage-runtime.mjs'
+    env['BROWSER_PHOTON_TARGET_ARCH' if panda else 'NOMAD_PHOTON_TARGET_ARCH'] = arch
+    if panda:
+        env['BROWSER_BRAND'] = 'panda'
     module = scratch / 'Netdisk'
     prepare_native_tools(node, target_os, root, snapshot, env)
-    run([node, stage, snapshot, module, '--asar'], browser, env, '组装 Photon/Electron/播放器及原生帧适配器')
-    if source_identity(root, args, target_os, arch) != identity:
+    run([node, stage, snapshot, module, '--asar'], browser_root, env, '组装 Photon/Electron/播放器及原生帧适配器')
+    if source_identity(root, args, target_os, arch, browser) != identity:
         raise RuntimeError('Photon 源码在构建期间变化，请重新构建')
     (module / 'source-pin.json').write_text(json.dumps(identity, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-    validate_module(module, browser, target_os, arch, identity['environment'])
+    validate_module(module, browser_root, target_os, arch, identity['environment'])
     return module
 
 
@@ -313,3 +338,33 @@ def check_signed_mac_runtime(app, browser, arch):
     if probe.returncode or probe.stdout.strip() != 'nomad-netdisk-component-health:ok':
         raise RuntimeError(f'签名后的 Photon {arch} 未通过 SQLite 和原生帧健康检查（exit {probe.returncode}）')
     F.log(f'签名后的 Photon 组件健康检查通过 (darwin/{arch})')
+
+
+def main():
+    parser = argparse.ArgumentParser(description='在当前平台组装浏览器内嵌网盘模块')
+    parser.add_argument('browser', choices=PHOTON_SOURCES)
+    parser.add_argument('output', type=Path, help='新建的 Netdisk 模块输出目录')
+    parser.add_argument('--env', choices=('test', 'prod'), default='prod')
+    parser.add_argument('--photon-source', type=Path)
+    args = parser.parse_args()
+    output = args.output.resolve()
+    if output.exists():
+        parser.error(f'输出目录已存在: {output}')
+    node = shutil.which('node')
+    if not node:
+        parser.error('需要 Node.js 22+ 和 pnpm')
+    arch = subprocess.check_output([node, '-p', 'process.arch'], text=True).strip()
+    if (F.HOST_OS, arch) not in SUPPORTED:
+        parser.error(f'不支持内嵌网盘构建目标 {F.HOST_OS}/{arch}')
+    output.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with tempfile.TemporaryDirectory(prefix='netdisk-', dir=output.parent) as work:
+            prepare(Path(__file__).resolve().parents[1], args, F.HOST_OS, arch, Path(work),
+                    args.browser).rename(output)
+    except (RuntimeError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f'{error}\n')
+    print(output)
+
+
+if __name__ == '__main__':
+    main()
