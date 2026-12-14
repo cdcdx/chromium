@@ -1366,7 +1366,7 @@ def run(root, args, project, target_os, arches, version, actions):
         F.err('Android 请将内核交付接入 app/libs/kernel/<arch> 并更新 runtime-manifest.json；--delivery 用于 PC')
     if getattr(args, 'dmg', False) and not F.DRY_RUN:
         prepare_dmg_tools(root, root / 'nomad_desktop', 'NOMAD_DMG_PYTHON')
-    # 环境由构建入口统一指定（默认 test），覆盖 start.sh 预设值；bundle / updater /
+    # 环境由构建入口统一指定，桌面默认 prod，Android 默认 test；bundle / updater /
     # KernelHost 等嵌套 dotnet 进程都从环境变量继承，无需逐条传 -p。
     # 注意 CLI 用 test/prod 命名产物目录，而 MSBuild 只接受 Test/Production，两者需显式映射。
     env = 'prod' if getattr(args, 'env', 'test') == 'prod' else 'test'

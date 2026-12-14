@@ -36,11 +36,11 @@ class PandaStartTest(unittest.TestCase):
                               env={**self.env, 'PANDA_TEST_EXIT': str(exit_code), 'TEST_BUILD_HOST': host},
                               capture_output=True, text=True)
 
-    def test_default_starts_the_test_packager_and_cleans_lock(self):
+    def test_default_starts_the_production_packager_and_cleans_lock(self):
         result = self.start()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.root / 'packager-called').is_file())
-        self.assertEqual((self.root / 'packager-called').read_text(), '--env test')
+        self.assertEqual((self.root / 'packager-called').read_text(), '--env prod')
         self.assertFalse((self.root / 'out/.build.lock').exists())
 
     def test_explicit_production_propagates_the_packager_exit_code(self):
@@ -60,31 +60,36 @@ class PandaStartTest(unittest.TestCase):
         result = self.start('--dmg', product='nomad')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.root / 'steps').read_text().splitlines(), [
-            'build nomad_desktop build package --variant release --env test --dmg',
+            'build nomad_desktop build package --variant release --env prod --dmg',
         ])
 
     def test_nomad_on_macos_defaults_to_app(self):
         result = self.start(product='nomad')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.root / 'steps').read_text().splitlines(), [
-            'build nomad_desktop build --variant release --env test',
-            'build nomad_desktop package --variant release --env test',
-        ])
-
-    def test_panda_on_macos_forwards_explicit_dmg(self):
-        result = self.start('release', '--dmg', 'prod')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((self.root / 'packager-called').read_text(), '--env prod --dmg')
-
-    def test_nomad_on_linux_keeps_the_platform_package(self):
-        result = self.start('release', 'prod', product='nomad', host='Linux')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((self.root / 'steps').read_text().splitlines(), [
             'build nomad_desktop build --variant release --env prod',
             'build nomad_desktop package --variant release --env prod',
         ])
 
-    def test_panda_defaults_to_test_delivery_directory(self):
+    def test_panda_on_macos_uses_production_for_dmg_by_default(self):
+        result = self.start('--dmg')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / 'packager-called').read_text(), '--env prod --dmg')
+
+    def test_panda_on_macos_allows_an_explicit_test_package(self):
+        result = self.start('release', '--dmg', 'test')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / 'packager-called').read_text(), '--env test --dmg')
+
+    def test_nomad_on_linux_allows_an_explicit_test_package(self):
+        result = self.start('release', 'test', product='nomad', host='Linux')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / 'steps').read_text().splitlines(), [
+            'build nomad_desktop build --variant release --env test',
+            'build nomad_desktop package --variant release --env test',
+        ])
+
+    def test_panda_defaults_to_production_delivery_directory(self):
         for host in ('Linux', 'MINGW64_NT-10.0'):
             with self.subTest(host=host):
                 steps = self.root / 'steps'
@@ -92,8 +97,8 @@ class PandaStartTest(unittest.TestCase):
                 result = self.start(host=host)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(steps.read_text().splitlines(), [
-                    'build panda_desktop build --variant release --env test',
-                    'build panda_desktop package --variant release --env test',
+                    'build panda_desktop build --variant release --env prod',
+                    'build panda_desktop package --variant release --env prod',
                 ])
 
     def test_zip_only_changes_packaging_of_either_product(self):
@@ -102,7 +107,7 @@ class PandaStartTest(unittest.TestCase):
                 with self.subTest(host=host, product=product):
                     steps = self.root / 'steps'
                     steps.unlink(missing_ok=True)
-                    result = self.start('release', 'prod', '--zip', product=product, host=host)
+                    result = self.start('--zip', product=product, host=host)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(steps.read_text().splitlines(), [
                         f'build {product}_desktop build --variant release --env prod',
@@ -116,13 +121,14 @@ class PandaStartTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertFalse((self.root / 'steps').exists())
 
-    def test_all_on_macos_shares_the_selected_environment(self):
-        for args, selected in [((), 'test'), (('release', 'prod'), 'prod')]:
-            with self.subTest(selected=selected):
+    def test_all_on_macos_defaults_to_production_and_allows_an_environment_override(self):
+        cases = [((), 'prod'), (('release', 'test'), 'test'), (('release', 'prod'), 'prod')]
+        for args, environment in cases:
+            with self.subTest(args=args):
                 steps = self.root / 'steps'
                 steps.unlink(missing_ok=True)
                 result = self.start(*args, '--dmg', product='all')
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn(f'build nomad_desktop build package --variant release --env {selected} --dmg',
+                self.assertIn(f'build nomad_desktop build package --variant release --env {environment} --dmg',
                               steps.read_text().splitlines())
-                self.assertEqual((self.root / 'packager-called').read_text(), f'--env {selected} --dmg')
+                self.assertEqual((self.root / 'packager-called').read_text(), f'--env {environment} --dmg')

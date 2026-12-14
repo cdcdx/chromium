@@ -345,10 +345,13 @@ class NomadTest(unittest.TestCase):
             project = 'nomad_android' if target_os == 'android' else 'nomad_desktop'
             with patch.object(nomad, 'run') as run:
                 self.quiet(build.main, [project, '--os', target_os, '--arch', 'all', '--ver', VERSION, '--dry-run'])
+                self.assertEqual(run.call_args.args[1].env, 'test' if target_os == 'android' else 'prod')
                 self.assertEqual(run.call_args.args[4], arches)
                 self.assertEqual(run.call_args.args[6], {'build', 'package'})
         with patch.object(nomad, 'run') as run:
-            self.quiet(build.main, ['nomad_desktop', '--os', 'macos', '--ver', VERSION, '--arch', 'x64', '--dry-run'])
+            self.quiet(build.main, ['nomad_desktop', '--os', 'macos', '--ver', VERSION, '--arch', 'x64',
+                                    '--env', 'test', '--dry-run'])
+            self.assertEqual(run.call_args.args[1].env, 'test')
             self.assertEqual(run.call_args.args[3], 'mac')
 
     def test_pc_publish_uses_requested_rid_and_platform(self):

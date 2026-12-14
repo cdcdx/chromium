@@ -66,7 +66,7 @@ def package_delivery(packager, browser, module, destination, arch, version, *, e
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--env', choices=('test', 'prod'), default='test', help='目标后端环境，默认为 test')
+    parser.add_argument('--env', choices=('test', 'prod'), default='prod', help='目标后端环境，默认为 prod')
     parser.add_argument('--dmg', action='store_true', help='交付 DMG，默认交付签名的 .app')
     options = parser.parse_args()
     arch = {'arm64': 'arm64', 'x86_64': 'x64'}.get(platform.machine())

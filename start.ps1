@@ -30,7 +30,7 @@ foreach ($Argument in ($args | Select-Object -Skip 1)) {
 if ($Positionals.Count -gt 2) { Stop-Usage '参数过多，请运行 .\start.ps1 help 查看用法。' }
 
 $Variant = if ($Positionals.Count -ge 1 -and $Positionals[0]) { $Positionals[0] } else { 'release' }
-$ApiEnv = if ($Positionals.Count -ge 2 -and $Positionals[1]) { $Positionals[1] } else { 'test' }
+$ApiEnv = if ($Positionals.Count -ge 2 -and $Positionals[1]) { $Positionals[1] } else { 'prod' }
 if ($UseZip -and $Command -notin 'nomad', 'panda', 'all') {
     Stop-Usage '--zip 适用于 nomad、panda 和 all。'
 }
@@ -76,10 +76,10 @@ function Show-Usage {
 用法: .\start.ps1 [命令] [构建配置] [后端环境] [--zip]
 
   arupa                             编译 + 打包 arupa 内核
-  nomad [release|debug] [test|prod] 编译 + 打包 nomad（默认 release + test）
-  panda [release|debug] [test|prod]  编译 + 打包 panda（默认 release + test）
+  nomad [release|debug] [test|prod] 编译 + 打包 nomad（默认 release + prod）
+  panda [release|debug] [test|prod]  编译 + 打包 panda（默认 release + prod）
   publish                           推送 arupa 交付包
-  all [release|debug] [test|prod]   编译 arupa、nomad 和 panda（panda 使用 release）
+  all [release|debug] [test|prod]   编译 arupa、nomad 和 panda（默认 release + prod，panda 使用 release）
   help                              显示本帮助
 
 后端环境 prod 会以 --env prod 传递，生成生产包（产物目录带 -prod 后缀）。

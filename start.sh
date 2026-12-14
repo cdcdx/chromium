@@ -98,13 +98,14 @@ usage() {
 用法: ./start.sh [命令] [构建配置] [后端环境] [--dmg|--zip]
 
   arupa                            编译 + 打包 arupa 内核
-  nomad [release|debug] [test|prod] 编译 + 打包 Nomad（默认 release + test）
-  panda [release|debug] [test|prod] 编译 + 打包 Panda（默认 release + test，macOS 仅 release）
+  nomad [release|debug] [test|prod] 编译 + 打包 Nomad（默认 release + prod）
+  panda [release|debug] [test|prod] 编译 + 打包 Panda（默认 release + prod，macOS 仅 release）
   publish                          推送 arupa 交付包
-  all [release|debug] [test|prod]   编译 Arupa、Nomad 和 Panda（默认 test，Panda 使用 release）
+  all [release|debug] [test|prod]   编译 Arupa、Nomad 和 Panda（默认 prod，Panda 使用 release）
   help                             显示本帮助
 
 后端环境 prod 生成生产包（产物目录带 -prod）。
+all 显式指定后端环境时同时用于 Nomad 和 Panda。
 Panda 的熊猫网盘随生产包交付。
 macOS 默认交付 .app；为 nomad、panda 或 all 指定 --dmg 可生成 DMG。
 Windows/Linux 默认交付目录；指定 --zip 同时生成 ZIP。
@@ -120,7 +121,7 @@ lower() {
 parse_browser_args() {
     local position=0 arg host_os
     variant=release
-    env_name=test
+    env_name=prod
     package_format=''
     for arg in "$@"; do
         case "$arg" in
@@ -135,7 +136,7 @@ parse_browser_args() {
             *)
                 case "$position" in
                     0) variant="$(lower "${arg:-release}")" ;;
-                    1) env_name="$(lower "${arg:-test}")" ;;
+                    1) env_name="$(lower "${arg:-prod}")" ;;
                     *) printf '[ERROR] 多余的打包参数: %s\n' "$arg" >&2; exit 1 ;;
                 esac
                 position=$((position + 1))

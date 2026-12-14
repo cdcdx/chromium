@@ -30,24 +30,24 @@ exit 0
             calls = log.read_text(encoding='utf-8').splitlines() if log.is_file() else []
             return result, calls
 
-    def test_browsers_default_to_test_directory(self):
+    def test_browsers_default_to_production_directory(self):
         for product in ('nomad', 'panda'):
             with self.subTest(product=product):
                 result, calls = self.run_start(product)
                 self.assertEqual(0, result.returncode, result.stderr)
                 self.assertEqual([
-                    f'build {product}_desktop build --variant release --env test',
-                    f'build {product}_desktop package --variant release --env test',
+                    f'build {product}_desktop build --variant release --env prod',
+                    f'build {product}_desktop package --variant release --env prod',
                 ], calls)
 
     def test_zip_is_forwarded_only_to_package(self):
         for product, variant in (('nomad', 'release'), ('panda', 'debug')):
             with self.subTest(product=product, variant=variant):
-                result, calls = self.run_start(product, variant, '--zip', 'prod')
+                result, calls = self.run_start(product, variant, '--zip', 'test')
                 self.assertEqual(0, result.returncode, result.stderr)
                 self.assertEqual([
-                    f'build {product}_desktop build --variant {variant} --env prod',
-                    f'build {product}_desktop package --variant {variant} --env prod --zip',
+                    f'build {product}_desktop build --variant {variant} --env test',
+                    f'build {product}_desktop package --variant {variant} --env test --zip',
                 ], calls)
 
     def test_all_preserves_the_kernel_zip_and_can_request_both_browser_zips(self):
@@ -56,23 +56,25 @@ exit 0
         self.assertEqual([
             'build arupa_desktop gen build --jobs 8',
             'build arupa_desktop package --zip',
-            'build nomad_desktop build --variant debug --env test',
-            'build nomad_desktop package --variant debug --env test --zip',
-            'build panda_desktop build --variant release --env test',
-            'build panda_desktop package --variant release --env test --zip',
+            'build nomad_desktop build --variant debug --env prod',
+            'build nomad_desktop package --variant debug --env prod --zip',
+            'build panda_desktop build --variant release --env prod',
+            'build panda_desktop package --variant release --env prod --zip',
         ], calls)
 
-    def test_all_can_build_both_browsers_for_production(self):
-        result, calls = self.run_start('all', 'release', 'prod')
-        self.assertEqual(0, result.returncode, result.stderr)
-        self.assertEqual([
-            'build arupa_desktop gen build --jobs 8',
-            'build arupa_desktop package --zip',
-            'build nomad_desktop build --variant release --env prod',
-            'build nomad_desktop package --variant release --env prod',
-            'build panda_desktop build --variant release --env prod',
-            'build panda_desktop package --variant release --env prod',
-        ], calls)
+    def test_all_applies_an_explicit_environment_to_both_browsers(self):
+        for environment in ('test', 'prod'):
+            with self.subTest(environment=environment):
+                result, calls = self.run_start('all', 'release', environment)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertEqual([
+                    'build arupa_desktop gen build --jobs 8',
+                    'build arupa_desktop package --zip',
+                    f'build nomad_desktop build --variant release --env {environment}',
+                    f'build nomad_desktop package --variant release --env {environment}',
+                    f'build panda_desktop build --variant release --env {environment}',
+                    f'build panda_desktop package --variant release --env {environment}',
+                ], calls)
 
     def test_dmg_is_rejected_before_invoking_build(self):
         for product in ('nomad', 'panda'):
@@ -85,4 +87,4 @@ exit 0
     def test_build_failure_stops_before_zip_packaging(self):
         result, calls = self.run_start('nomad', '--zip', fail_build=True)
         self.assertEqual(23, result.returncode)
-        self.assertEqual(['build nomad_desktop build --variant release --env test'], calls)
+        self.assertEqual(['build nomad_desktop build --variant release --env prod'], calls)

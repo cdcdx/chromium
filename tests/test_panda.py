@@ -15,8 +15,8 @@ from package_panda_macos import package_delivery
 
 
 class PandaDeliveryTest(unittest.TestCase):
-    def test_windows_and_linux_default_to_test_without_embedded_netdisk(self):
-        configurations = [((), 'test', True), (('--env', 'prod'), 'prod', False)]
+    def test_windows_and_linux_default_to_production_with_embedded_netdisk(self):
+        configurations = [((), 'prod', False), (('--env', 'test'), 'test', True)]
         for target in ('win', 'linux'):
             for options, environment, no_netdisk in configurations:
                 with self.subTest(target=target, environment=environment):
