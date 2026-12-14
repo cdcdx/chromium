@@ -22,12 +22,35 @@ from panda import delivery_base
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def newest_local_delivery(arch):
+    """本地 dist/ 里最新的同架构内核交付（先比版本，再比序号）。"""
+    pattern = re.compile(rf'arupa-mac-{re.escape(arch)}-(\d+(?:\.\d+){{3}})-static-(\d+)$')
+    best = None
+    for path in (ROOT / 'dist').glob(f'arupa-mac-{arch}-*-static-*'):
+        matched = pattern.fullmatch(path.name)
+        if not matched or not path.is_dir():
+            continue
+        key = (tuple(int(part) for part in matched[1].split('.')), int(matched[2]))
+        if best is None or key > best[0]:
+            best = (key, path)
+    return best[1] if best else None
+
+
 def verify_panda_sdk(browser, packager, arch):
     override = os.environ.get('BROWSER_ARUPA_DELIVERY_ROOT')
     if override:
         os.environ['BROWSER_ARUPA_DELIVERY_ROOT'] = str(Path(override).expanduser().resolve())
     plan = json.loads(subprocess.check_output([*packager, '--plan'], cwd=browser, text=True))
     sdk = plan['resources']['kernelDirectory']
+    if (not sdk or not Path(sdk).is_dir()) and not override:
+        # Config/Kernel.props 的 pin 是给 CI 核对分发目录用的；本地腾磁盘时常整份删掉交付目录
+        # （每个近 800MB），只剩 zip。这里退回最新的本地交付，避免打包被已不存在的路径卡住。
+        fallback = newest_local_delivery(arch)
+        if fallback is not None:
+            F.log(f'内核 pin 路径不存在，改用最新的本地交付: {fallback}')
+            os.environ['BROWSER_ARUPA_DELIVERY_ROOT'] = str(fallback)
+            plan = json.loads(subprocess.check_output([*packager, '--plan'], cwd=browser, text=True))
+            sdk = plan['resources']['kernelDirectory']
     if not sdk or not Path(sdk).is_dir():
         F.err(f'找不到 Panda 的 macOS {arch} Arupa SDK: {sdk}；可通过 BROWSER_ARUPA_DELIVERY_ROOT 选择完整交付目录')
     resolver = browser / 'Scripts/lib/repository_config.py'
