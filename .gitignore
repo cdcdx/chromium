@@ -29,6 +29,7 @@ backup/
 dist/
 docs/
 out/
+src_out/
 package/
 patches/
 src/chrome/browser/arupa_android

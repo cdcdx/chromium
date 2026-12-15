@@ -43,7 +43,7 @@ def build_parser():
     p.add_argument("--delivery", type=Path, help="PC 浏览器使用的桌面内核交付包")
     p.add_argument("--pc-project", type=Path, help="PC 浏览器主 csproj；默认按系统定位")
     p.add_argument("--variant", choices=("debug", "release"), default="release", help="浏览器构建配置")
-    p.add_argument("--env", choices=("test", "prod"), default="prod",
+    p.add_argument("--env", choices=("test", "prod"), default=None,
                    help="浏览器后端环境：桌面默认 prod，Android 默认 test；生产包目录加 -prod 后缀")
     p.add_argument("--no-web", action="store_true", help="PC 浏览器复用已有 WebUI 资源")
     p.add_argument("--photon-source", type=Path, help="网盘源码目录；默认按产品选择 photon-desktop-nomad 或 photon-desktop-panda")
