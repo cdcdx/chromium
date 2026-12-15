@@ -1883,7 +1883,7 @@ namespace Arupa
         public int SurfaceKind, Reserved;
     }
 
-    public sealed class ArupaWebView : IDisposable
+    public sealed partial class ArupaWebView : IDisposable
     {
         private IntPtr _handle;
         private readonly Interop.OnGpuFrameNative _onGpuFrame;
@@ -2790,7 +2790,11 @@ namespace Arupa
         }
 
         /// <summary>split-tunnel 传输路由 (名单内走 socks / 名单外直连)。传 typed 或裸 JSON。</summary>
-        public void SetTransportRoute(string routeJson) { Interop.arupa_webview_set_transport_route(_handle, routeJson); ThrowRouteError(); }
+        public void SetTransportRoute(string routeJson)
+        {
+            var result = ApplyTransportRoute(routeJson);
+            if (!result.Accepted) throw new InvalidOperationException(result.Code ?? "route_unavailable");
+        }
         private static void ThrowRouteError()
         {
             var error = ArupaKernel.LastErrorJson();

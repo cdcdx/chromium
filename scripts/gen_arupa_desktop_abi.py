@@ -476,16 +476,20 @@ def duplicate_wrappers(dotnet_dir) -> list:
     if not directory.is_dir():
         return []
     problems = []
+    companion_types = {
+        "MivpnWorkerReadiness.cs": "ArupaKernel",
+        "MivpnPackage.cs": "ArupaKernel",
+        "TransportRouteInterop.cs": "ArupaWebView",
+    }
     for path in sorted(directory.glob("*.cs")):
         if path.name in (WRAPPER_NAME, GENERATED_NAME):
             continue
         text = read_text(path)
-        # MiVPN APIs are separately maintained partial extensions. Keep
-        # accidental full wrapper copies blocked; the stage build checks its
-        # members together with the primary wrapper and generated ABI surface.
-        if path.name in ("MivpnWorkerReadiness.cs", "MivpnPackage.cs"):
+        # Known companions extend one wrapper type. The stage build still
+        # checks their members against the primary wrapper and generated ABI.
+        if companion_type := companion_types.get(path.name):
             declarations = re.findall(r"\b((?:\w+\s+)*)class\s+(ArupaWebView|ArupaKernel)\b", text)
-            if declarations and all(name == "ArupaKernel" and "partial" in modifiers.split()
+            if declarations and all(name == companion_type and "partial" in modifiers.split()
                                     for modifiers, name in declarations):
                 continue
         if "class ArupaWebView" in text or "class ArupaKernel" in text:
