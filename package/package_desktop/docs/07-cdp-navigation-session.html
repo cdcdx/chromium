@@ -1,0 +1,20 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>导航与 DevTools 会话</title><style>body{font:16px/1.7 system-ui;max-width:900px;margin:40px auto;padding:0 24px;color:#202124}code,pre{background:#f4f5f7}pre{padding:16px;overflow:auto}</style>
+<h1>导航与 DevTools 会话</h1>
+<p>Windows SDK97 起新增 <code>cdp.navigation_session.v1</code>。它表示普通导航及同一 DevTools 目标内的 renderer 切换保留会话，由 Chromium 维护协议状态。公开 C ABI 不变；不要仅根据 CDP 导出函数存在推断此行为。</p>
+<pre>if (arupa_kernel_supports("cdp.navigation_session.v1") == 1) {
+  // Attach once per View; enable Page/Runtime before using their APIs.
+  arupa_webview_cdp_attach(view, on_message, user);
+}</pre>
+<p>按需启用 <code>Page.enable</code>、<code>Runtime.enable</code> 后，使用 <code>arupa_webview_cdp_send</code> 设置 Emulation 偏好、注册 document-start 脚本或 Runtime binding 后，无需因每次导航而 detach/attach。正常 renderer 切换不再合成 ARUPA_CDP_SESSION_REBOUND，也不重放历史注册列表；删除脚本和 binding 的结果随会话保留。</p>
+<p>这不保证旧文档的在途求值能在新文档完成。调用方仍需处理协议错误、执行上下文销毁、超时、View 销毁与真正的 DevTools 目标替换；不得盲目重试带副作用的命令。关闭或替换 View 后应释放原回调所有者，重新挂接新 View。回调线程、字符串有效期及销毁规则沿用公共头文件和现有 CDP 合同。</p>
+<p>缺少此能力的旧 SDK 仍需要原有导航恢复策略。Nomad 通过 Host 能力握手区分两者：新 SDK 对每个文档合并颜色偏好同步，提交时仅重试失败调用；旧 SDK 保留原有强制恢复。</p>
+<p>回归入口：<code>arupa_render_lifecycle_test</code> 验证跨站导航中的颜色偏好、一次性脚本注册、Runtime binding 及删除后不恢复；<code>arupa_cdpwindow_test</code> 验证导航期间每条协议请求均得到终态。性能应以同机、同窗口、同 profile 的完整宿主对照为准，不能以接口返回成功代替首屏或加载测试。</p><h2>内置 DevTools 的多目标会话（SDK104）</h2>
+<p>SDK104 修复 flattened 子会话命令被转发到主页面 renderer 的问题，并让过期 sessionId 的请求在原请求会话中返回明确错误。普通 <code>arupa_webview_cdp_attach/send</code> 的页面目标合同不变。</p>
+<p>内置 DevTools 同时采用 Tab 目标与 <code>targetType=tab</code> 前端配置，由 Chromium 自动附加主页面、跨进程 iframe、PDF 查看器和 PDF 内容目标。Page、DOM、Runtime 与 Debugger 命令应发给所属页面/iframe 会话；Tab 根目标只负责目标管理等能力。前端必须完整保留请求、回复和事件的 sessionId，不能仅用命令 ID 关联不同会话。不要把向普通 View 注册脚本的主页面调用改发到 Tab 根目标。</p>
+<p>调用 <code>arupa_webview_open_devtools_checked</code> 后等待前端完成连接及主页面 Frame 初始化，再呈现工具。打开前应创建专用前端 View，不给它复制普通网页的 PDF 编辑/打印权限。关闭、导航、renderer 退出和内核退出均应撤销旧会话并终结在途请求；不能把有副作用的旧命令重发给新文档。</p>
+<p>PDF 的 Network 列表应在启用采集后刷新验证，可见固定 PDF 查看器扩展来源的 HTML/JS/CSS 和 PDF 内容流。不同打包版本、共享资源映射及缓存会影响条目数；先确认正确子目标、响应正文和脚本断点，不以条目总数判断等价。资源包直接提供的组件文件可以没有网络传输字节，内容大小仍按实际响应体显示。保持 file 来源隔离。</p>
+<p>调试目标发现及 Network/Debugger 采集仅在打开 DevTools 后启用，关闭后释放。回归入口 <code>arupa_browser_shortcuts_test</code> 的 pdf 阶段覆盖普通/无痕的子 Frame/Runtime/DOM、Network 与 Sources 正文一致、断点暂停/恢复、过期会话错误以及关闭重开。没有 GUI、无痕或对应平台的实测证据时，不应把它们记为已验收。</p>
+<h2>PDF 查看器提交与资源生命周期（SDK105）</h2>
+<p>SDK105 修复刷新或关闭缓存时，解析器早到的 bootstrap/样式请求被旧 FrameTreeNode 当前文档误拒绝的竞态。子资源工厂绑定具体 RenderFrameHost、浏览器导航 ID 和提交后的 WeakDocumentPtr；早到请求仅等待对应导航提交，最多暂存 64 项。导航失败、Frame 或 View 销毁时终结等待，不将旧工厂重新授权给下一份文档。来源、固定查看器、已认领 PDF 流和 GET 限制继续保留。</p>
+<p>验收须等待查看器资源加载完成，再验证全部资源的 finished/failed/状态码、bootstrap API、自定义元素初始化及 PDF 内容流。外层页面 load 完成不保证内部 PDF 内容流已经完成。关闭缓存刷新、连续重开和普通/无痕窗口均须覆盖。</p>
+</html>
