@@ -38,19 +38,13 @@ def newest_local_delivery(arch):
 
 def verify_panda_sdk(browser, packager, arch):
     override = os.environ.get('BROWSER_ARUPA_DELIVERY_ROOT')
-    if override:
-        os.environ['BROWSER_ARUPA_DELIVERY_ROOT'] = str(Path(override).expanduser().resolve())
+    delivery = Path(override).expanduser().resolve() if override else newest_local_delivery(arch)
+    if delivery is not None:
+        os.environ['BROWSER_ARUPA_DELIVERY_ROOT'] = str(delivery)
+        if not override:
+            F.log(f'使用最新的本地 {arch} Arupa 交付: {delivery}')
     plan = json.loads(subprocess.check_output([*packager, '--plan'], cwd=browser, text=True))
     sdk = plan['resources']['kernelDirectory']
-    if (not sdk or not Path(sdk).is_dir()) and not override:
-        # Config/Kernel.props 的 pin 是给 CI 核对分发目录用的；本地腾磁盘时常整份删掉交付目录
-        # （每个近 800MB），只剩 zip。这里退回最新的本地交付，避免打包被已不存在的路径卡住。
-        fallback = newest_local_delivery(arch)
-        if fallback is not None:
-            F.log(f'内核 pin 路径不存在，改用最新的本地交付: {fallback}')
-            os.environ['BROWSER_ARUPA_DELIVERY_ROOT'] = str(fallback)
-            plan = json.loads(subprocess.check_output([*packager, '--plan'], cwd=browser, text=True))
-            sdk = plan['resources']['kernelDirectory']
     if not sdk or not Path(sdk).is_dir():
         F.err(f'找不到 Panda 的 macOS {arch} Arupa SDK: {sdk}；可通过 BROWSER_ARUPA_DELIVERY_ROOT 选择完整交付目录')
     resolver = browser / 'Scripts/lib/repository_config.py'
