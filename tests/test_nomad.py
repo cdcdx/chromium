@@ -677,6 +677,19 @@ class NomadTest(unittest.TestCase):
         self.assertEqual(len(trashed), 1)
         self.assertEqual((trashed[0] / 'stale.txt').read_text(), 'old')
 
+    def test_linux_desktop_offers_both_document_viewers(self):
+        repo = self.root / 'nomad_desktop'
+        icon = repo / 'NomadBrowser.Avalonia/Assets/logo.png'
+        icon.parent.mkdir(parents=True)
+        icon.write_bytes(b'nomad-icon')
+        payload = self.root / 'payload'
+        payload.mkdir()
+        self.quiet(nomad.write_linux_desktop_integration, repo, payload)
+        desktop = (payload / 'nomadbrowser.desktop.in').read_text(encoding='utf-8')
+        mime = next(line for line in desktop.splitlines() if line.startswith('MimeType='))
+        self.assertIn('application/pdf', mime.split(';'))
+        self.assertIn('text/markdown', mime.split(';'))
+
     def test_linux_kernel_host_is_published_into_arupa_desktop(self):
         # OOP 宿主必须落在 arupa-desktop/（UI 侧按 <ArupaDir>/<exe> 探，chromium 还要同目录找 .pak）。
         repo = self.root / 'nomad_desktop'

@@ -1799,6 +1799,22 @@ namespace Arupa
         }
         private readonly HashSet<long> _tokens = new();
         private bool _disposed;
+        private Request? _closeRequest;
+
+        // Called under the view's submission lock. Native beforeunload has no
+        // cancellation API: retain its callback after a caller's wait expires,
+        // and join it instead of submitting a second request that native rejects.
+        internal Task<string?> StartClose(Action<IntPtr> dispatch)
+        {
+            if (_closeRequest == null || _closeRequest.Completion.Task.IsCompleted)
+            {
+                var request = TryStart() ?? throw new InvalidOperationException("Close request unavailable.");
+                _closeRequest = request;
+                try { dispatch(request.User); }
+                catch { request.Cancel(); _closeRequest = null; throw; }
+            }
+            return _closeRequest.Completion.Task;
+        }
 
         internal sealed class Request
         {
@@ -2475,17 +2491,27 @@ namespace Arupa
         [Obsolete("Set ArupaWebViewOptions.PendingContentsToken when creating a view instead.")]
         public void AdoptPendingContents(string token)
             => throw new NotSupportedException("Pending contents must be adopted when creating a view.");
+
+        /// <summary>Requests beforeunload permission. Concurrent/retried calls join
+        /// the pending native request. The host owns its response deadline and
+        /// recovery UI; Dispose releases the request when the view is closed.</summary>
         public async Task<bool> RequestCloseAsync()
         {
-            NativeEvalRequests.Request? request;
+            Task<string?> pending;
             lock (_evalLifetime)
             {
                 if (_handle == IntPtr.Zero) return true;
-                request = _evalRequests.TryStart();
-                if (request == null) return false;
-                Interop.arupa_webview_request_close(_handle, NativeEvalRequests.CallbackPointer, request.User);
+                pending = _evalRequests.StartClose(user =>
+                    Interop.arupa_webview_request_close(_handle, NativeEvalRequests.CallbackPointer, user));
             }
-            return await request.WaitAsync(31000).ConfigureAwait(false) == "true";
+            var result = await pending.ConfigureAwait(false);
+            lock (_evalLifetime) { if (_handle == IntPtr.Zero) return true; }
+            return result switch
+            {
+                "true" => true,
+                "false" => false,
+                _ => throw new InvalidOperationException("Close request ended without a decision.")
+            };
         }
 
         /// <summary>在宿主创建的专用 frontend view 中打开当前页的 Chromium DevTools。

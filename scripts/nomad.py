@@ -502,7 +502,7 @@ def write_linux_desktop_integration(repo, payload):
         'Categories=Network;WebBrowser;\n'
         # 与 xdg-settings 那条路配套：有这些 MimeType 才可能被选为默认处理器。
         'MimeType=x-scheme-handler/http;x-scheme-handler/https;'
-        'x-scheme-handler/about;x-scheme-handler/unknown;text/html;\n'
+        'x-scheme-handler/about;x-scheme-handler/unknown;text/html;application/pdf;text/markdown;\n'
         'StartupNotify=true\n'
         # Avalonia 在 X11 下用入口程序集名作 WM_CLASS（本工程 AssemblyName=NomadBrowser）。
         'StartupWMClass=NomadBrowser\n', encoding='utf-8')
