@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -55,8 +56,27 @@ def check_delivery(sdk, project, target, version):
     print(f"[INFO] {target} Arupa {marker} ABI {lock['abi']} 校验通过", flush=True)
 
 
-def checked(command, cwd, env):
+def checked(command, cwd, env, *, retry_plugin_links=False):
     print("[INFO]", " ".join(map(str, command)), flush=True)
+    if retry_plugin_links:
+        # Flutter writes its plugin metadata before attempting symlinks. Only
+        # retry this specific failure, once, after fixing the missing links.
+        with subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT) as process:
+            link_error = b""
+            for line in process.stdout:
+                if b"Building with plugins requires symlink support" in line:
+                    link_error = line + process.stdout.read()
+                    break
+                sys.stdout.buffer.write(line)
+                sys.stdout.buffer.flush()
+            if process.wait() == 0:
+                return
+            if not link_error or not create_plugin_junctions(cwd, pub_cache(env)):
+                sys.stdout.buffer.write(link_error)
+                sys.stdout.buffer.flush()
+                raise subprocess.CalledProcessError(process.returncode, command)
+        print("[INFO] 已创建 Windows 插件目录联接，重新执行 Flutter 构建", flush=True)
     subprocess.run(list(map(str, command)), cwd=cwd, env=env, check=True)
 
 
@@ -97,32 +117,25 @@ def windows_build_lock(root):
 def drive_environment(project, env):
     # Use the sibling checkout's SSH transport only for the same server and
     # repository. Do not change Git settings for other commands or users.
-    repo = project.parent / "photon-flutter"
-    if not (repo / ".git").exists():
+    if not (project / "tools/drive_sdk.py").is_file():
         yield
         return
-    remote = subprocess.run(["git", "-C", repo, "remote", "get-url", "origin"],
-                            capture_output=True, text=True)
-    if remote.returncode:
-        yield
-        return
-    origin = remote.stdout.strip()
     old_path = sys.path[:]
     sys.path.insert(0, str(project / "tools"))
     try:
         import drive_sdk
         url, _ = drive_sdk.source()
-        if os.name == "nt":
-            packages = drive_sdk._drive_packages((drive_sdk.APP / "pubspec.lock").read_bytes())
-            commit = packages.get(drive_sdk.PACKAGE)
-            cache = Path(env.get("PUB_CACHE") or Path(env["LOCALAPPDATA"]) / "Pub/Cache")
-            if commit and (cache / "git" / f"photon-flutter-{commit}" / ".git").is_dir():
-                env.setdefault("NOMAD_PUB_OFFLINE", "1")
     finally:
         sys.path[:] = old_path
+    repo = project.parent / "photon-flutter"
+    if not (repo / ".git").exists():
+        yield drive_sdk
+        return
+    remote = subprocess.run(["git", "-C", repo, "remote", "get-url", "origin"],
+                            capture_output=True, text=True)
     parsed = urlsplit(url)
     ssh = f"git@{parsed.hostname}:{parsed.path.lstrip('/')}"
-    if origin != ssh or parsed.scheme != "http":
+    if remote.returncode or remote.stdout.strip() != ssh or parsed.scheme != "http":
         yield drive_sdk
         return
     with tempfile.TemporaryDirectory() as folder:
@@ -131,6 +144,71 @@ def drive_environment(project, env):
         subprocess.run(["git", "config", "--file", config, f"url.{ssh}.insteadOf", url], check=True)
         env["XDG_CONFIG_HOME"] = folder
         yield drive_sdk
+
+
+def pub_cache(env):
+    return Path(env.get("PUB_CACHE") or Path(env["LOCALAPPDATA"]) / "Pub/Cache")
+
+
+def create_plugin_junctions(project, cache):
+    import _winapi
+
+    app = project / "apps/browser"
+    plugins = read_json(app / ".flutter-plugins-dependencies")["plugins"]["windows"]
+    links = app / "windows/flutter/ephemeral/.plugin_symlinks"
+    if links.resolve() != app.resolve() / "windows/flutter/ephemeral/.plugin_symlinks":
+        raise ValueError("Windows 插件目录指向项目外部")
+    links.mkdir(parents=True, exist_ok=True)
+    created = False
+    for plugin in plugins:
+        name = plugin["name"]
+        target = Path(plugin["path"]).resolve(strict=True)
+        if (not re.fullmatch(r"[A-Za-z0-9_]+", name) or not (target / "pubspec.yaml").is_file()
+                or not any(target.is_relative_to(root.resolve()) for root in (project, cache))):
+            raise ValueError(f"Windows 插件名或目录无效: {name}")
+        link = links / name
+        if not os.path.lexists(link):
+            _winapi.CreateJunction(str(target), str(link))
+            created = True
+        if not link.samefile(target):
+            raise ValueError(f"Windows 插件目录与当前依赖不一致: {name}")
+    return created
+
+
+def ensure_drive_checkout(cache, url, branch, commit, env):
+    """Materialize Pub's revision directory before it reads nested pubspecs."""
+    git = cache / "git"
+    checkout = git / f"photon-flutter-{commit}"
+    if (checkout / ".git").is_dir():
+        return
+    if checkout.exists():
+        raise ValueError(f"网盘缓存目录不完整，已保留现场: {checkout}")
+    # Pub names the bare mirror using SHA-1 of the original dependency URL.
+    mirror = git / "cache" / ("photon-flutter-" + hashlib.sha1(url.encode()).hexdigest())
+    local = mirror.is_dir() and subprocess.run(
+        ["git", "-C", mirror, "cat-file", "-e", commit + "^{commit}"],
+        capture_output=True, env=env).returncode == 0
+    print(f"[INFO] 准备网盘提交 {commit[:12]}（{'本地 Git 镜像' if local else '远端分支'}）", flush=True)
+    git.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=git, prefix=".drive-") as work:
+        stage = Path(work) / "checkout"
+        source = mirror if local else url
+        options = [] if local else ["--single-branch", "--branch", branch, "--depth=1"]
+        commands = [
+            ["clone", "--no-checkout", "-c", "core.longpaths=true", *options, "--", source, stage],
+            ["-C", stage, "checkout", "--detach", commit],
+            ["-C", stage, "diff", "--quiet", "HEAD", "--"],
+        ]
+        for command in commands:
+            if subprocess.run(["git", *command], env=env, capture_output=True).returncode:
+                raise ValueError(f"无法准备网盘 {branch} @ {commit[:12]}，请检查 Git 权限、网络和磁盘空间")
+        head = subprocess.check_output(["git", "-C", stage, "rev-parse", "HEAD"], env=env, text=True)
+        if head.strip() != commit:
+            raise ValueError("网盘检出版本与远端提交不符")
+        (stage / ".git/pub-packages").write_text(".", encoding="utf-8")
+        # A partial checkout must never be visible to another Pub process.
+        stage.rename(checkout)
+        nomad.inherit_published_permissions(checkout)
 
 
 def replace_lock(path, expected, content):
@@ -150,8 +228,8 @@ def replace_lock(path, expected, content):
 @contextmanager
 def cached_windows_drive(drive, env):
     # On Windows Pub can decode git show as the local code page during
-    # upgrade. Resolve an already cached checkout from its UTF-8 files.
-    if drive is None or env.get("NOMAD_PUB_OFFLINE") != "1":
+    # upgrade. Resolve from verified UTF-8 files, even on a new revision.
+    if drive is None:
         yield
         return
     lock = drive.APP / "pubspec.lock"
@@ -163,14 +241,16 @@ def cached_windows_drive(drive, env):
     result = subprocess.run(["git", "ls-remote", "--refs", "--", url, ref],
                             capture_output=True, text=True, env=env, timeout=60)
     head = result.stdout.split()
-    if (result.returncode or len(head) != 2 or head[1] != ref or not re.fullmatch("[0-9a-f]{40}", head[0])
-            or not re.fullmatch("[0-9a-f]{40}", current or "") or current == head[0]
-            or set(packages.values()) != {current}):
-        yield
-        return
+    if result.returncode or len(head) != 2 or head[1] != ref or not re.fullmatch("[0-9a-f]{40}", head[0]):
+        raise ValueError(f"无法确认网盘 {branch} 的远端提交，请检查 Git 权限和网络")
+    if not re.fullmatch("[0-9a-f]{40}", current or "") or set(packages.values()) != {current}:
+        raise ValueError("pubspec.lock 中的网盘提交缺失或不一致")
     commit = head[0]
-    cache = Path(env.get("PUB_CACHE") or Path(env["LOCALAPPDATA"]) / "Pub/Cache")
-    if not (cache / "git" / f"photon-flutter-{commit}" / ".git").is_dir():
+    cache = pub_cache(env)
+    ensure_drive_checkout(cache, url, branch, commit, env)
+    if current == commit:
+        if (cache / "hosted").is_dir():
+            env.setdefault("NOMAD_PUB_OFFLINE", "1")
         yield
         return
     # A sibling of apps/browser preserves the relative path dependencies.
@@ -186,16 +266,27 @@ def cached_windows_drive(drive, env):
                 sections[i] = section.replace(current.encode(), commit.encode())
         draft.write_bytes(b"".join(sections))
         dart = Path(env["FLUTTER_ROOT"]) / "bin/cache/dart-sdk/bin/dart.exe"
-        checked([dart, "pub", "get", "--offline"], scratch, env)
+        try:
+            checked([dart, "pub", "get", "--offline"], scratch, env)
+        except subprocess.CalledProcessError:
+            if env.get("NOMAD_PUB_OFFLINE") == "1":
+                raise
+            print("[INFO] 尝试联网解析网盘依赖", flush=True)
+            checked([dart, "pub", "get"], scratch, env)
         resolved = draft.read_bytes()
-    if set(drive._drive_packages(resolved).values()) != {commit}:
+    resolved_packages = drive._drive_packages(resolved)
+    if resolved_packages.get(drive.PACKAGE) != commit or set(resolved_packages.values()) != {commit}:
         raise ValueError("网盘缓存与远端提交不一致")
+    env.setdefault("NOMAD_PUB_OFFLINE", "1")
     replace_lock(lock, original, resolved)
     try:
         # drive_sdk still checks the remote, package graph and Git checkout.
         yield
     finally:
-        replace_lock(lock, resolved, original)
+        # A concurrent checkout may have restored these exact bytes already.
+        # Never overwrite a third version of the lockfile.
+        if lock.read_bytes() != original:
+            replace_lock(lock, resolved, original)
 
 
 def apple_environment(project, env):
@@ -272,7 +363,8 @@ def build_windows(project, sdk, env, variant):
         checked([sys.executable, "tools/stage-whisper-runtime.py"], project, env)
     if not (runtime / "voice-runtime/windows-x64/kokoro_voice.exe").exists():
         checked([sys.executable, "tools/stage-kokoro-runtime.py", "--platform", "windows-x64"], project, env)
-    checked([sys.executable, "tools/drive_sdk.py", "build", "windows", "--mode", variant], project, env)
+    checked([sys.executable, "tools/drive_sdk.py", "build", "windows", "--mode", variant],
+            project, env, retry_plugin_links=True)
     result = project / "apps/browser/build/windows/x64/runner" / variant.title()
     for name in ("arupa_kernel.dll", "arupa_render.exe", "arupa_kernel_host.exe", ".arupa-delivery-id"):
         dest = result / "arupa"

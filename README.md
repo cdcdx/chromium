@@ -224,6 +224,8 @@ VS/SDK 版本解析使用当前 Chromium 的 `build/vs_toolchain.py`，不在外
 
 在工作区根目录运行 `.\start.ps1 flutter`（Windows PowerShell）或 `bash start.sh flutter`（Bash）。
 macOS 默认为 Debug，Windows 默认为 Release，均使用 SIT 并包含网盘。
+Windows 构建会核对网盘 PC 分支的最新提交。新版本尚未检出时，脚本优先从 Pub 的 Git 镜像准备工作副本，镜像缺少该提交时从远端拉取。
+构建期间临时解析网盘依赖，结束后恢复原有 `pubspec.lock`。普通 PowerShell 缺少符号链接权限时，脚本会尝试用目录联接生成 Windows 插件链接。
 可用 `.\start.ps1 flutter debug` 或 `bash start.sh flutter release` 指定配置。
 两个启动脚本共用 `out/.build.lock`，编译成功后将完整应用打包到工作区根目录的
 `dist/nomad-flutter-<平台>-<架构>-<Chromium 版本>-<配置>-<序号>/`。同一平台、架构、版本和配置的序号独立递增，默认保留最近两份。

@@ -228,10 +228,85 @@ with nomad_flutter.windows_build_lock(Path(sys.argv[1])):
                     self.assertEqual(run.call_args.args[0][1:], ["pub", "get", "--offline"])
                     raise ValueError("build failed")
             self.assertEqual(lock.read_text(), snapshot(old))
+            with flutter.cached_windows_drive(drive, env):
+                # Another workspace command has already restored the exact original.
+                lock.write_text(snapshot(old))
+            self.assertEqual(lock.read_text(), snapshot(old))
             with self.assertRaisesRegex(ValueError, "pubspec.lock"):
                 with flutter.cached_windows_drive(drive, env):
                     lock.write_text("concurrent edit")
             self.assertEqual(lock.read_text(), "concurrent edit")
+
+    def test_new_drive_commit_is_checked_out_before_pub_resolution(self):
+        app = self.project / "apps/browser"
+        app.mkdir(parents=True)
+        (app / "pubspec.yaml").write_text("name: browser")
+        old, new = "1" * 40, "2" * 40
+        lock = app / "pubspec.lock"
+        lock.write_text(f"  drive:\n    resolved-ref: {old}\n")
+        cache = self.root / "empty cache"
+        env = {"PUB_CACHE": str(cache), "FLUTTER_ROOT": str(self.root)}
+        drive = SimpleNamespace(APP=app, PACKAGE="drive", source=lambda: ("mock", "pc"),
+                                _drive_packages=lambda data: {"drive": data.decode().split()[-1]})
+        remote = subprocess.CompletedProcess([], 0, stdout=new + "\trefs/heads/pc\n")
+        with patch.object(flutter.subprocess, "run", return_value=remote), \
+                patch.object(flutter, "ensure_drive_checkout") as checkout, patch.object(flutter, "checked") as run:
+            with flutter.cached_windows_drive(drive, env):
+                checkout.assert_called_once_with(cache, "mock", "pc", new, env)
+                self.assertIn(new, lock.read_text())
+                self.assertIn("get", run.call_args.args[0])
+                self.assertEqual(env["NOMAD_PUB_OFFLINE"], "1")
+            self.assertIn(old, lock.read_text())
+            checkout.side_effect = ValueError("checkout failed")
+            with self.assertRaisesRegex(ValueError, "checkout failed"):
+                with flutter.cached_windows_drive(drive, env):
+                    self.fail("should not enter pub upgrade")
+            self.assertIn(old, lock.read_text())
+
+    @unittest.skipUnless(os.name == "nt", "Windows directory junctions")
+    def test_windows_plugin_junctions_only_link_known_packages(self):
+        app = self.project / "apps/browser"
+        app.mkdir(parents=True)
+        cache = self.root / "pub"
+        source = cache / "git/drive/plugin"
+        source.mkdir(parents=True)
+        (source / "pubspec.yaml").touch()
+        spec = app / ".flutter-plugins-dependencies"
+        plugin = {"name": "example", "path": str(source)}
+        spec.write_text(json.dumps({"plugins": {"windows": [plugin]}}))
+        self.assertTrue(flutter.create_plugin_junctions(self.project, cache))
+        link = app / "windows/flutter/ephemeral/.plugin_symlinks/example"
+        self.assertTrue(link.samefile(source))
+        self.assertFalse(flutter.create_plugin_junctions(self.project, cache))
+        plugin["name"] = "../escape"
+        spec.write_text(json.dumps({"plugins": {"windows": [plugin]}}))
+        with self.assertRaises(ValueError):
+            flutter.create_plugin_junctions(self.project, cache)
+
+    def test_only_retries_missing_symlink_privilege_once(self):
+        env = dict(os.environ, PUB_CACHE=str(self.root / "cache"))
+        command = [sys.executable, "-c", "print('Building with plugins requires symlink support.'); exit(1)"]
+        with patch.object(flutter, "create_plugin_junctions", return_value=True) as repair, \
+                patch.object(flutter.subprocess, "run") as retry:
+            flutter.checked(command, self.project, env, retry_plugin_links=True)
+            repair.assert_called_once_with(self.project, self.root / "cache")
+            retry.assert_called_once_with(command, cwd=self.project, env=env, check=True)
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                flutter.checked([sys.executable, "-c", "raise SystemExit(17)"], self.project, env,
+                                retry_plugin_links=True)
+            self.assertEqual(error.exception.returncode, 17)
+            self.assertEqual(retry.call_count, 1)
+            self.assertEqual(repair.call_count, 1)
+
+    def test_failed_git_clone_does_not_leave_a_partial_checkout(self):
+        cache = self.root / "empty cache"
+        with patch.object(flutter.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)) as run:
+            with self.assertRaisesRegex(ValueError, "无法准备网盘"):
+                flutter.ensure_drive_checkout(cache, "mock", "pc", "1" * 40, {})
+        command = run.call_args.args[0]
+        self.assertEqual(command[:2], ["git", "clone"])
+        self.assertEqual(command[command.index("--branch") + 1], "pc")
+        self.assertEqual(list((cache / "git").iterdir()), [])
 
     @unittest.skipUnless(shutil.which("bash"), "Bash is required")
     def test_bash_start_builds_and_packages(self):
