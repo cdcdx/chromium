@@ -1,5 +1,6 @@
 """Offline tests for the Flutter entry point and sealed SDK selection."""
 from contextlib import redirect_stderr, redirect_stdout
+import hashlib
 import io
 import json
 import os
@@ -307,6 +308,27 @@ with nomad_flutter.windows_build_lock(Path(sys.argv[1])):
         self.assertEqual(command[:2], ["git", "clone"])
         self.assertEqual(command[command.index("--branch") + 1], "pc")
         self.assertEqual(list((cache / "git").iterdir()), [])
+
+    def test_cached_checkout_does_not_hide_a_stale_pub_mirror(self):
+        cache = self.root / "pub"
+        url, commit = "mock", "1" * 40
+        mirror = cache / "git/cache" / ("photon-flutter-" + hashlib.sha1(url.encode()).hexdigest())
+        mirror.mkdir(parents=True)
+        (cache / "git" / ("photon-flutter-" + commit) / ".git").mkdir(parents=True)
+        ok = subprocess.CompletedProcess([], 0)
+        missing = subprocess.CompletedProcess([], 1)
+        with patch.object(flutter.subprocess, "run", side_effect=[missing, ok, ok]) as git:
+            flutter.ensure_drive_checkout(cache, url, "pc", commit, {})
+            calls = [call.args[0] for call in git.call_args_list]
+            self.assertEqual([cmd[3] for cmd in calls], ["cat-file", "fetch", "cat-file"])
+            self.assertTrue(all(cmd[2] == mirror for cmd in calls))
+            self.assertIn("refs/heads/pc:refs/heads/pc", calls[1])
+        with patch.object(flutter.subprocess, "run", side_effect=[missing, ok, missing]):
+            with self.assertRaisesRegex(ValueError, "Git 镜像"):
+                flutter.ensure_drive_checkout(cache, url, "pc", commit, {})
+        with patch.object(flutter.subprocess, "run", return_value=ok) as git:
+            flutter.ensure_drive_checkout(cache, url, "pc", commit, {})
+            self.assertEqual(git.call_count, 1)
 
     @unittest.skipUnless(shutil.which("bash"), "Bash is required")
     def test_bash_start_builds_and_packages(self):
