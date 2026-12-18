@@ -216,9 +216,27 @@ VS/SDK 版本解析使用当前 Chromium 的 `build/vs_toolchain.py`，不在外
 | 入口 | 项目 | 目标系统 | CPU |
 |---|---|---|---|
 | `build.ps1` | `arupa_desktop` / `nomad_desktop` | win | x86 / x64 / arm64 |
+| `build.ps1` | `nomad_flutter` | win | x64 |
 | `build.sh` | `arupa_desktop` / `nomad_desktop` | macos（别名 mac） | x64 / arm64 |
 | `build.sh` | `arupa_desktop` / `nomad_desktop` | linux | x86 / x64 / arm64 |
 | `build.sh` | `arupa_android` / `nomad_android` | android | x64 / arm64 |
+| `build.sh` | `nomad_flutter` | mac / win（Git Bash） | arm64 / x64 |
+
+在工作区根目录运行 `.\start.ps1 flutter`（Windows PowerShell）或 `bash start.sh flutter`（Bash）。
+macOS 默认为 Debug，Windows 默认为 Release，均使用 SIT 并包含网盘。
+可用 `.\start.ps1 flutter debug` 或 `bash start.sh flutter release` 指定配置。
+两个启动脚本共用 `out/.build.lock`，编译成功后将完整应用打包到工作区根目录的
+`dist/nomad-flutter-<平台>-<架构>-<Chromium 版本>-<配置>-<序号>/`。同一平台、架构、版本和配置的序号独立递增，默认保留最近两份。
+Windows 示例为 `dist/nomad-flutter-win-x64-154.0.8037.21-release-1/ZhufengBrowser.exe`，
+macOS 示例为 `dist/nomad-flutter-mac-arm64-154.0.8037.21-debug-1/ZhufengBrowser.app`。
+交付目录内附 `build-manifest.json` 和 `SHA256SUMS.txt`。移动 Windows 应用时请保留整个目录。
+需要指定 SDK 时，可用 `.\build.ps1 nomad_flutter build package --delivery <目录>` 或 `bash build.sh nomad_flutter build package --delivery <目录>`。
+macOS Release 需要设置 `NOMAD_CODE_SIGN_IDENTITY`，使用 Developer ID Application 身份。
+先按 `nomad_flutter/README.md` 准备 Flutter 和平台依赖。Windows 可将 NuGet CLI 放在 `nomad_flutter/.tooling/bin`，将 x64 JDK 解压到 `nomad_flutter/.tooling/jdk`。将与 `nomad_flutter/tools/sdk-lock.json`
+匹配的静态 SDK 解压目录和同名 ZIP 放在 `dist/` 下。可通过 `--delivery` 指定其他位置的解压目录。
+入口会校验原始归档、文件清单、平台、交付号及 ABI。单独执行 `nomad_flutter build` 可以只编译，原始产物仍保留在
+`nomad_flutter/dist/ZhufengBrowser.app` 或
+`nomad_flutter/apps/browser/build/windows/x64/runner/<配置>/ZhufengBrowser.exe`。
 
 桌面目标在相应系统宿主构建，同系统内可选择不同 CPU。Android 在 Linux 宿主构建。
 `arupa_desktop` 省略 `--os` / `--arch` 时默认当前系统、当前芯片；
@@ -379,7 +397,11 @@ WebUI 依赖安装用 `npm ci`/`npm install`（有 lockfile 时优先 `ci`），
 Nomad 在 Windows/Linux x64 和 macOS ARM64/x64 默认同时构建、打包 Photon 网盘。源码默认读取
 `photon-desktop-nomad` 工作区的 `feature/embed-brower` 分支；可通过
 `--photon-source /path/to/photon-desktop-nomad` 指定独立工作区。需要 Node.js 22+、pnpm，
-以及 Photon 私有依赖的安装权限（沿用源码目录的 `.npmrc`，该文件不会进入交付包）。
+以及 Photon 私有依赖的安装权限。Nomad 从源码目录的 `.npmrc` 读取项目设置，并读取用户级
+`.npmrc` 中的登录配置，两个文件都不会复制到暂存源码或交付包。
+Windows 下如果 pnpm 无法访问共享缓存文件，脚本会用 `.tools/photon-pnpm-store` 和复制模式重试一次。
+收到 `ERR_PNPM_FETCH_401` 时，请确认当前用户已登录 `@photon` 私有仓库。将凭据限定到该仓库，
+保存在用户级配置中，避免将访问令牌写入 Git 跟踪的项目文件。
 Windows 还需 Visual C++ 构建工具和 Python 以编译原生帧适配器；Node-API 头文件会自动缓存。
 macOS 需要目标架构的 Node.js 和 Node-API 头文件，以及 Xcode。打包会实际启动随包 Electron，检查 SQLite 和原生帧适配器。
 构建在隔离目录生成 Photon 输出，不复用、覆盖源码目录已有的 `out/`；`--env test` 对应

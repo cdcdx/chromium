@@ -1187,12 +1187,12 @@ def desktop_provenance(root, args, target_os, arch, version):
 
 
 def delivery_base(identity):
-    """构建目录与交付目录的公共名字：nomad-<os>-<arch>-<version>-<release|debug>[-prod]。
+    """构建名采用 <产品>-<os>-<arch>-<version>-<release|debug>[-prod]，交付时追加序号。
 
-    统一用产品名 nomad（不再带 nomad_desktop / nomad_android 的项目名），桌面与 Android
-    靠 os 字段区分，release/debug 靠 variant 区分；交付目录名再追加 -<序号>。
-    生产包额外带 -prod 后缀，避免与默认的测试包互相覆盖或清理。"""
-    name = (f"nomad-{identity['os']}-{identity['arch']}-"
+    Flutter 与桌面版可使用相同的内核版本与环境，用独立前缀分别编号和保留历史。
+    """
+    product = 'nomad-flutter' if identity.get('project') == 'nomad_flutter' else 'nomad'
+    name = (f"{product}-{identity['os']}-{identity['arch']}-"
             f"{identity['version']}-{identity['variant']}")
     if identity.get('env', 'test') != 'test':
         name += f"-{identity['env']}"

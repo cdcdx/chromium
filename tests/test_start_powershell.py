@@ -12,13 +12,18 @@ POWERSHELL = shutil.which('powershell') or shutil.which('pwsh')
 
 @unittest.skipUnless(POWERSHELL, 'PowerShell is required')
 class PowerShellStartTest(unittest.TestCase):
-    def run_start(self, *arguments, fail_build=False):
+    def run_start(self, *arguments, fail_build=False, lock_owner=None):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             script = root / 'start.ps1'
             shutil.copy2(ROOT / 'start.ps1', script)
             log = root / 'calls.log'
+            lock = root / 'out/.build.lock'
+            if lock_owner is not None:
+                lock.mkdir(parents=True)
+                (lock / 'pid').write_text(str(lock_owner))
             (root / 'one.ps1').write_text("""\
+if ($args[2] -ne 'publish' -and (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'out/.build.lock/pid')) -ne "$PID") { exit 24 }
 [IO.File]::AppendAllText((Join-Path $PSScriptRoot 'calls.log'), (($args -join ' ') + [Environment]::NewLine))
 if ($env:TEST_START_FAIL_BUILD -eq '1' -and $args[2] -eq 'build') { exit 23 }
 exit 0
@@ -28,7 +33,34 @@ exit 0
                 [POWERSHELL, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', str(script), *arguments],
                 cwd=root, env=env, capture_output=True, timeout=20)
             calls = log.read_text(encoding='utf-8').splitlines() if log.is_file() else []
+            if lock_owner == os.getpid():
+                self.assertEqual((lock / 'pid').read_text(), str(lock_owner))
+            else:
+                self.assertFalse(lock.exists())
             return result, calls
+
+    def test_flutter_builds_and_packages_the_requested_variant(self):
+        for options, variant in (((), 'release'), (('release',), 'release'), (('DeBuG',), 'debug')):
+            with self.subTest(options=options):
+                result, calls = self.run_start('FlUtTeR', *options)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertEqual([f'build nomad_flutter build package --variant {variant}'], calls)
+
+    def test_flutter_rejects_environments_packaging_and_unknown_variants(self):
+        for options in (('prod',), ('profile',), ('debug', 'test'), ('release', 'prod'), ('--zip',), ('--dmg',)):
+            with self.subTest(options=options):
+                result, calls = self.run_start('flutter', *options)
+                self.assertEqual(1, result.returncode)
+                self.assertEqual([], calls)
+
+    def test_flutter_respects_live_lock_and_reclaims_stale_lock_on_failure(self):
+        result, calls = self.run_start('flutter', lock_owner=os.getpid())
+        self.assertEqual(1, result.returncode)
+        self.assertIn(str(os.getpid()).encode(), result.stderr)
+        self.assertEqual([], calls)
+        result, calls = self.run_start('flutter', lock_owner=2147483647, fail_build=True)
+        self.assertEqual(23, result.returncode, result.stderr)
+        self.assertEqual(['build nomad_flutter build package --variant release'], calls)
 
     def test_browsers_default_to_production_directory(self):
         for product in ('nomad', 'panda'):

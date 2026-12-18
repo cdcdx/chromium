@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 编译入口（macOS / Linux / Windows Git Bash）
-# 用法: ./start.sh [arupa|nomad|panda|publish|all] [release|debug] [test|prod] [--dmg|--zip]
+# 用法: ./start.sh [arupa|flutter|nomad|panda|publish|all] [release|debug] [test|prod] [--dmg|--zip]
 set -euo pipefail
 
 # export NomadApiEnvironment=test
@@ -13,13 +13,23 @@ LOCK_DIR="$ROOT/out/.build.lock"
 # 构建互斥：两次构建并发会互相删掉 out/.publish-* 暂存目录、抢占 obj 产物
 # （Avalonia AVLN9999 "file in use"），因此同一时间只允许一个构建。
 # macOS 自带 bash 3.2 没有 flock，用 mkdir 的原子性实现，持有者出错时按 PID 判定残留。
+build_holder_alive() {
+    if [[ -r /proc/$$/winpid ]]; then
+        # Git Bash 的 kill -0 只识别 MSYS PID，PowerShell 使用 Windows PID。
+        ps -W | awk -v pid="$1" '$4 == pid { found=1 } END { exit !found }'
+    else
+        kill -0 "$1" 2>/dev/null
+    fi
+}
+
 acquire_build_lock() {
     mkdir -p "$ROOT/out"
-    local retries=0
+    local retries=0 owner=$$
+    if [[ -r /proc/$$/winpid ]]; then owner="$(cat /proc/$$/winpid)"; fi
     while ! mkdir "$LOCK_DIR" 2>/dev/null; do
         local holder
         holder="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
-        if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
+        if [ -n "$holder" ] && build_holder_alive "$holder"; then
             printf '[ERROR] 已有构建在运行（PID %s），并发构建会互相破坏产物，已中止\n' "$holder" >&2
             exit 1
         fi
@@ -30,7 +40,7 @@ acquire_build_lock() {
             exit 1
         fi
     done
-    printf '%s' "$$" > "$LOCK_DIR/pid"
+    printf '%s' "$owner" > "$LOCK_DIR/pid"
     trap 'rm -rf "$LOCK_DIR"' EXIT INT TERM
 }
 
@@ -98,6 +108,7 @@ usage() {
 用法: ./start.sh [命令] [构建配置] [后端环境] [--dmg|--zip]
 
   arupa                            编译 + 打包 arupa 内核
+  flutter [release|debug]          编译 Nomad Flutter 到 dist/nomad-flutter-*（macOS 默认 debug，Windows 默认 release，SIT）
   nomad [release|debug] [test|prod] 编译 + 打包 Nomad（默认 release + prod）
   panda [release|debug] [test|prod] 编译 + 打包 Panda（默认 release + prod，macOS 仅 release）
   publish                          推送 arupa 交付包
@@ -158,6 +169,18 @@ parse_browser_args() {
 
 cmd="$(lower "${1:-all}")"
 case "$cmd" in
+    flutter)
+        if [[ $# -gt 2 ]]; then
+            printf '[ERROR] 用法: bash start.sh flutter [release|debug]\n' >&2
+            exit 1
+        fi
+        default_variant=release
+        if [[ "$(uname -s)" == Darwin ]]; then default_variant=debug; fi
+        variant="$(lower "${2:-$default_variant}")"
+        check_variant "$variant"
+        acquire_build_lock
+        bash "$ROOT/build.sh" nomad_flutter build package --variant "$variant"
+        ;;
     arupa)
         acquire_build_lock
         build_arupa

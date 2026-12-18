@@ -16,6 +16,11 @@ import netdisk
 
 class NetdiskTest(unittest.TestCase):
     def setUp(self):
+        # Restoring empty environment variables via putenv deletes them on
+        # Windows, which can break Git's inherited GIT_CONFIG_VALUE_* pairs.
+        environment = patch.object(os, 'environ', os.environ.copy())
+        environment.start()
+        self.addCleanup(environment.stop)
         temporary = tempfile.TemporaryDirectory(prefix='Photon packaging ')
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
@@ -111,6 +116,46 @@ class NetdiskTest(unittest.TestCase):
             self.assertNotIn(key, env)
         self.assertEqual(env['NPM_CONFIG_USERCONFIG'], str(source / '.npmrc'))
         self.assertIn('-embedded-sit-', env['VITE_SENTRY_RELEASE'])
+
+    def test_nomad_keeps_user_login_outside_snapshot(self):
+        source = self.source()
+        identity = netdisk.source_identity(self.root, self.args, 'win', 'x64')
+        user = self.write('user/.npmrc', 'fixture-login')
+        scratch = self.root / 'scratch'
+        with patch.dict(os.environ, {'NPM_CONFIG_USERCONFIG': str(user)}):
+            env = netdisk.child_environment(source, scratch, identity)
+        self.assertEqual(env['NPM_CONFIG_USERCONFIG'], str(source / '.npmrc'))
+        self.assertEqual(env['NPM_CONFIG_GLOBALCONFIG'], str(user))
+        self.assertFalse((scratch / '.npmrc').exists())
+
+    def test_store_permission_failure_retries_only_in_snapshot(self):
+        snapshot = self.root / 'scratch/photon-source'
+        self.write('scratch/photon-source/node_modules/partial')
+        self.write('photon-desktop-nomad/node_modules/keep')
+        store = self.root / '.tools/photon-pnpm-store'
+        error = rb"ERR_PNPM_EPERM open 'D:\.pnpm-store\v3\files\bf" + b'\\' + b'0' * 126
+        failed = subprocess.CompletedProcess([], 1, stdout=error)
+        ok = subprocess.CompletedProcess([], 0, stdout=b'')
+        with patch.object(netdisk.subprocess, 'run', side_effect=[failed, ok]) as run:
+            netdisk.run(['install'], snapshot, {}, 'install', private=True, fallback_store=store)
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_args_list[0].kwargs['env'], {})
+        self.assertEqual(run.call_args.kwargs['env']['NPM_CONFIG_STORE_DIR'], str(store))
+        self.assertEqual(run.call_args.kwargs['env']['NPM_CONFIG_PACKAGE_IMPORT_METHOD'], 'copy')
+        self.assertFalse((snapshot / 'node_modules').exists())
+        self.assertTrue((self.root / 'photon-desktop-nomad/node_modules/keep').is_file())
+
+    def test_private_errors_distinguish_auth_and_deny_raw_output(self):
+        for code in ('ERR_PNPM_FETCH_401', 'ERR_PNPM_FETCH_403', 'ERR_PNPM_EACCES', 'ERR_PNPM_UNKNOWN_SECRET'):
+            error = (code + ' https://private.invalid/ Authorization: Bearer hidden-value').encode()
+            failed = subprocess.CompletedProcess([], 1, stdout=error)
+            with self.subTest(code=code), patch.object(netdisk.subprocess, 'run', return_value=failed) as run:
+                with self.assertRaises(RuntimeError) as raised:
+                    netdisk.run(['install'], self.root, {}, 'install', private=True, fallback_store=self.root / 'store')
+                run.assert_called_once()
+                message = str(raised.exception)
+                self.assertIn(code if code in netdisk.PNPM_FAILURES else '退出码 1', message)
+                self.assertNotRegex(message, 'private.invalid|Authorization|hidden-value|SECRET')
 
     @unittest.skipUnless(shutil.which('node'), 'Node.js is required to parse Photon dotenv')
     def test_production_monitoring_gets_only_selected_credentials(self):

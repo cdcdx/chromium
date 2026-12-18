@@ -33,16 +33,26 @@ ACTIONS_ORDER = ("gen", "build", "package", "publish")
 
 
 
+class BuildArgumentParser(argparse.ArgumentParser):
+    def parse_args(self, args=None, namespace=None):
+        # Direct callers of build_parser() need the same defaults as main().
+        parsed = super().parse_args(args, namespace)
+        if parsed.variant is None:
+            local_mac = parsed.project == "nomad_flutter" and (parsed.os or F.HOST_OS) == "mac"
+            parsed.variant = "debug" if local_mac else "release"
+        return parsed
+
+
 def build_parser():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("project", choices=("arupa_desktop", "arupa_android", "nomad_desktop", "nomad_android", "panda_desktop", *ALIASES))
+    p = BuildArgumentParser(description=__doc__)
+    p.add_argument("project", choices=("arupa_desktop", "arupa_android", "nomad_desktop", "nomad_flutter", "nomad_android", "panda_desktop", *ALIASES))
     p.add_argument("actions", nargs="*", help="gen / build / package / publish / all（默认 all；浏览器仅 build + package；publish 仅内核）")
     p.add_argument("--os", type=normalize_os, choices=tuple(MATRIX), default="")
     p.add_argument("--args", type=Path, help="build 目录内的 GN 配置；默认 build/<os>/args.gn")
     p.add_argument("--arch", choices=("x86", "x64", "arm64", "all"), default="", help="默认：桌面为当前芯片，arupa_android 为 all，Android 浏览器为 arm64")
     p.add_argument("--delivery", type=Path, help="PC 浏览器使用的桌面内核交付包")
     p.add_argument("--pc-project", type=Path, help="PC 浏览器主 csproj；默认按系统定位")
-    p.add_argument("--variant", choices=("debug", "release"), default="release", help="浏览器构建配置")
+    p.add_argument("--variant", choices=("debug", "release"), help="浏览器构建配置（Flutter macOS 默认 debug，其余默认 release）")
     p.add_argument("--env", choices=("test", "prod"), default=None,
                    help="浏览器后端环境：桌面默认 prod，Android 默认 test；生产包目录加 -prod 后缀")
     p.add_argument("--no-web", action="store_true", help="PC 浏览器复用已有 WebUI 资源")
@@ -480,6 +490,9 @@ def main(argv=None):
     args = p.parse_args(argv)
     F.DRY_RUN = args.dry_run
     project = ALIASES.get(args.project, args.project)
+    if project == "nomad_flutter":
+        import nomad_flutter
+        return nomad_flutter.run(ROOT, args, p)
     if args.env is None:
         args.env = "prod" if project in ("nomad_desktop", "panda_desktop") else "test"
     # 浏览器工程与内核工程按前缀区分：arupa_* 是内核，nomad_* 是浏览器外壳。

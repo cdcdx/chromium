@@ -76,6 +76,12 @@ def child_environment(source, scratch, identity, browser='nomad_desktop'):
     product = 'panda-cloud-desktop' if browser == 'panda_desktop' else 'photon-desktop'
     env['VITE_SENTRY_RELEASE'] = f"{product}@{identity['version']}+{identity['commit'][:12]}-embedded-{identity['environment']}-{identity['sourceSha256'][:12]}"
     if (source / '.npmrc').is_file() and browser != 'panda_desktop':
+        # The snapshot has no project .npmrc. Layer the user's login below the
+        # project settings without copying either file into the build directory.
+        user_config = Path(env.pop('npm_config_userconfig', None) or
+                           env.get('NPM_CONFIG_USERCONFIG') or Path.home() / '.npmrc').expanduser()
+        if user_config.is_file():
+            env['NPM_CONFIG_GLOBALCONFIG'] = str(user_config.resolve())
         env['NPM_CONFIG_USERCONFIG'] = str(source / '.npmrc')
     return env
 
@@ -103,7 +109,16 @@ def monitoring_environment(node, source, environment, env):
     return {**env, **{key: value for key, value in credentials.items() if value}}
 
 
-def run(command, cwd, env, label, private=False):
+PNPM_FAILURES = {
+    'ERR_PNPM_FETCH_401': '仓库未接受登录凭据，请检查 @photon 私有仓库的 npm 登录和用户级 .npmrc',
+    'ERR_PNPM_FETCH_403': '仓库拒绝访问，请检查依赖读取权限',
+    'ERR_PNPM_EPERM': '文件访问被拒绝，请检查 pnpm 缓存和构建目录权限',
+    'ERR_PNPM_EACCES': '文件访问被拒绝，请检查 pnpm 缓存和构建目录权限',
+    'ERR_PNPM_OUTDATED_LOCKFILE': 'pnpm-lock.yaml 与 package.json 不一致，请核对 Photon 源码版本',
+}
+
+
+def run(command, cwd, env, label, private=False, fallback_store=None):
     F.log(label)
     if F.DRY_RUN:
         return
@@ -111,7 +126,21 @@ def run(command, cwd, env, label, private=False):
         result = subprocess.run([str(p) for p in command], cwd=cwd, env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         if result.returncode:
-            raise RuntimeError(label + '失败；请检查 Photon 私有依赖权限与网络（凭据相关输出未展示）')
+            # Never echo registry output, URLs or tokens, even on unknown errors.
+            match = re.search(rb'\bERR_PNPM_[A-Z0-9_]+\b', result.stdout)
+            code = match[0].decode('ascii') if match else ''
+            if (fallback_store and code in ('ERR_PNPM_EPERM', 'ERR_PNPM_EACCES')
+                    and re.search(rb'[/\\]files[/\\][0-9a-f]{2}[/\\][0-9a-f]{32}', result.stdout)):
+                # Only the isolated snapshot is passed here. Keep partial links
+                # out of the retry without deleting or modifying the shared store.
+                modules = cwd / 'node_modules'
+                if modules.exists():
+                    modules.rename(cwd.parent / 'photon-failed-node_modules')
+                retry_env = {**env, 'NPM_CONFIG_STORE_DIR': str(fallback_store),
+                             'NPM_CONFIG_PACKAGE_IMPORT_METHOD': 'copy'}
+                return run(command, cwd, retry_env, f'{code}，使用工作区独立缓存重试 Photon 安装', private=True)
+            detail = f'{code}，{PNPM_FAILURES[code]}' if code in PNPM_FAILURES else f'退出码 {result.returncode}'
+            raise RuntimeError(f'{label}失败（{detail}，凭据相关输出未展示）')
     else:
         subprocess.run([str(p) for p in command], cwd=cwd, env=env, check=True)
 
@@ -235,7 +264,8 @@ def prepare(root, args, target_os, arch, scratch, browser='nomad_desktop'):
              source / 'node_modules', snapshot / 'node_modules'], snapshot, env, '复用已安装的 Photon 依赖（不改写原构建输出）')
     else:
         run([node, '-e', "const r=require('node:child_process').spawnSync(process.platform==='win32'?'pnpm.cmd':'pnpm',['install','--frozen-lockfile'],{stdio:'inherit',shell:process.platform==='win32'});process.exit(r.status??1)"],
-            snapshot, env, '安装锁定的 Photon 构建依赖', private=True)
+            snapshot, env, '安装锁定的 Photon 构建依赖', private=True,
+            fallback_store=root / '.tools/photon-pnpm-store' if target_os == 'win' else None)
     # An interrupted/cleaned dependency install may retain package.json while
     # losing the downloaded Electron runtime. pnpm's lockfile check won't fix it.
     executable = {'mac': 'Electron.app/Contents/MacOS/Electron', 'win': 'electron.exe', 'linux': 'electron'}[target_os]

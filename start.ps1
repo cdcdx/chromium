@@ -1,14 +1,56 @@
 ﻿#!/usr/bin/env pwsh
 # Windows 编译入口，转发到 one.ps1 的 build 子命令。
-# 用法: .\start.ps1 [arupa|nomad|panda|publish|all] [release|debug] [test|prod] [--zip]
+# 用法: .\start.ps1 [arupa|flutter|nomad|panda|publish|all] [release|debug] [test|prod] [--zip]
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $One = Join-Path $Root 'one.ps1'
 $Jobs = 8
+$LockDir = Join-Path $Root 'out\.build.lock'
 
 function Stop-Usage([string] $Message) {
     [Console]::Error.WriteLine("[ERROR] $Message")
     exit 1
+}
+
+# 与 start.sh 共用构建锁。先写入 PID 再原子改名，避免另一入口看见空锁。
+function Enter-BuildLock {
+    $Pending = "$LockDir.$([guid]::NewGuid())"
+    [void] [IO.Directory]::CreateDirectory($Pending)
+    try {
+        [IO.File]::WriteAllText((Join-Path $Pending 'pid'), "$PID")
+        for ($Attempt = 0; $Attempt -lt 3; $Attempt++) {
+            try {
+                [IO.Directory]::Move($Pending, $LockDir)
+                return
+            } catch [IO.IOException], [UnauthorizedAccessException] {
+                if (-not [IO.Directory]::Exists($LockDir)) {
+                    # 新建目录的句柄可能还未释放。短暂重试后保留原始异常。
+                    if ($Attempt -eq 2) { throw }
+                    Start-Sleep -Milliseconds (150 * ($Attempt + 1))
+                    continue
+                }
+            }
+            $OwnerFile = Join-Path $LockDir 'pid'
+            $Owner = Get-Content -LiteralPath $OwnerFile -ErrorAction SilentlyContinue -First 1
+            if ($Owner -match '^[0-9]+$' -and (Get-Process -Id $Owner -ErrorAction SilentlyContinue)) {
+                Stop-Usage "已有构建在运行（PID $Owner），已中止"
+            }
+            if (-not $Owner) {
+                # Bash 在 mkdir 后写 pid，给它留出完成写入的时间。
+                Start-Sleep -Milliseconds 150
+                if ([IO.File]::Exists($OwnerFile)) { continue }
+            }
+            # 仅清理已失效的锁文件和空目录。
+            [IO.File]::Delete($OwnerFile)
+            [IO.Directory]::Delete($LockDir)
+        }
+        Stop-Usage "获取构建锁失败 $LockDir"
+    } finally {
+        if ([IO.Directory]::Exists($Pending)) {
+            [IO.File]::Delete((Join-Path $Pending 'pid'))
+            [IO.Directory]::Delete($Pending)
+        }
+    }
 }
 
 $Command = if ($args.Count -ge 1 -and $args[0]) { ([string] $args[0]).ToLowerInvariant() } else { 'all' }
@@ -76,6 +118,7 @@ function Show-Usage {
 用法: .\start.ps1 [命令] [构建配置] [后端环境] [--zip]
 
   arupa                             编译 + 打包 arupa 内核
+  flutter [release|debug]           编译 Nomad Flutter 到 dist/nomad-flutter-*（默认 release，SIT，包含网盘）
   nomad [release|debug] [test|prod] 编译 + 打包 nomad（默认 release + prod）
   panda [release|debug] [test|prod]  编译 + 打包 panda（默认 release + prod）
   publish                           推送 arupa 交付包
@@ -89,37 +132,55 @@ Nomad 和 Panda 默认生成交付目录。添加 --zip 会同时生成 ZIP。
 }
 
 # 浏览器参数先校验，确保 all 模式也在构建内核前发现输入错误。
-if ($Command -in 'nomad', 'panda', 'all') {
+if ($Command -eq 'flutter' -and $Positionals.Count -gt 1) {
+    Stop-Usage '用法: .\start.ps1 flutter [release|debug]'
+}
+if ($Command -in 'flutter', 'nomad', 'panda', 'all') {
     if ($Variant -notin 'release', 'debug') {
         Stop-Usage "未知构建配置 $Variant（可选 release / debug）"
     }
-    if ($ApiEnv -notin 'test', 'prod') {
+    if ($Command -ne 'flutter' -and $ApiEnv -notin 'test', 'prod') {
         Stop-Usage "未知后端环境 $ApiEnv（可选 test / prod）"
     }
 }
 
-switch ($Command) {
-    'arupa' {
-        Invoke-ArupaBuild
+$NeedsLock = $Command -in 'arupa', 'flutter', 'nomad', 'panda', 'all'
+if ($NeedsLock) { Enter-BuildLock }
+try {
+    switch ($Command) {
+        'flutter' {
+            Invoke-Step "nomad_flutter build + package ($Variant, SIT)" @('build', 'nomad_flutter', 'build', 'package', '--variant', $Variant)
+        }
+        'arupa' {
+            Invoke-ArupaBuild
+        }
+        { $_ -in 'nomad', 'panda' } {
+            Invoke-BrowserBuild $Command $Variant $ApiEnv $UseZip
+        }
+        'publish' {
+            Invoke-ArupaPublish
+        }
+        'all' {
+            Invoke-ArupaBuild
+            Invoke-BrowserBuild 'nomad' $Variant $ApiEnv $UseZip
+            Invoke-BrowserBuild 'panda' 'release' $ApiEnv $UseZip
+        }
+        { $_ -in 'help', '-h', '--help' } {
+            Show-Usage
+        }
+        default {
+            Write-Host "[ERROR] 未知命令: $Command" -ForegroundColor Red
+            Write-Host ''
+            Show-Usage
+            exit 1
+        }
     }
-    { $_ -in 'nomad', 'panda' } {
-        Invoke-BrowserBuild $Command $Variant $ApiEnv $UseZip
-    }
-    'publish' {
-        Invoke-ArupaPublish
-    }
-    'all' {
-        Invoke-ArupaBuild
-        Invoke-BrowserBuild 'nomad' $Variant $ApiEnv $UseZip
-        Invoke-BrowserBuild 'panda' 'release' $ApiEnv $UseZip
-    }
-    { $_ -in 'help', '-h', '--help' } {
-        Show-Usage
-    }
-    default {
-        Write-Host "[ERROR] 未知命令: $Command" -ForegroundColor Red
-        Write-Host ''
-        Show-Usage
-        exit 1
+} finally {
+    if ($NeedsLock) {
+        $OwnerFile = Join-Path $LockDir 'pid'
+        if ((Get-Content -LiteralPath $OwnerFile -ErrorAction SilentlyContinue -First 1) -eq "$PID") {
+            [IO.File]::Delete($OwnerFile)
+            [IO.Directory]::Delete($LockDir)
+        }
     }
 }
