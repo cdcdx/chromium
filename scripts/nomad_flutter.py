@@ -21,7 +21,7 @@ import nomad
 import source_provenance as provenance
 from apple_tools import prepare_mac_toolchain
 
-CPUS = {"mac": "arm64", "win": "x64"}
+CPUS = {"mac": "arm64", "win": "x64", "linux": "x64"}
 
 
 def read_json(path):
@@ -35,6 +35,8 @@ def check_delivery(sdk, project, target, version):
         archive = read_json(project / "tools/windows-package/tooling-lock.json")["sdkArchive"]
         digest = archive["sha256"]
     else:
+        if target == "linux":
+            lock = lock["linuxX64"]
         digest = lock["archiveSha256"]
     delivery = lock["deliveryId"]
     if not delivery.startswith(version + "+"):
@@ -385,7 +387,7 @@ def package(root, args, product, identity, delivery):
             payload.mkdir()
             nomad.copy_payload_tree(product, payload / product.name, "mac")
         else:
-            nomad.copy_payload_tree(product.parent, payload, "win")
+            nomad.copy_payload_tree(product.parent, payload, identity["os"])
         nomad.seal(payload, identity, {"kernelDeliveryId": delivery})
         return nomad.package(args, payload, identity) / product.name
 
@@ -393,7 +395,7 @@ def package(root, args, product, identity, delivery):
 def run(root, args, parser):
     target = args.os or fetch.HOST_OS
     if target not in CPUS or args.arch not in ("", CPUS[target]):
-        parser.error("nomad_flutter 支持 mac/arm64 和 win/x64")
+        parser.error("nomad_flutter 支持 mac/arm64、win/x64 和 linux/x64")
     if args.actions not in ([], ["build"], ["build", "package"]) or args.dmg or args.zip or args.link != "static":
         parser.error("nomad_flutter 仅支持静态 SDK 的 build 或 build package 动作")
     if (args.num is not None and args.num < 1) or args.keep < 0:
@@ -403,7 +405,8 @@ def run(root, args, parser):
     project = root / "nomad_flutter"
     version = fetch.chromium_version()
     lock = read_json(project / "tools/sdk-lock.json")
-    delivery = (lock["windowsX64"] if target == "win" else lock)["deliveryId"]
+    platform_key = {"win": "windowsX64", "linux": "linuxX64"}.get(target)
+    delivery = (lock[platform_key] if platform_key else lock)["deliveryId"]
     if args.ver and args.ver != version:
         parser.error("指定版本与 Chromium 版本不一致")
     name = f"arupa-{target}-{CPUS[target]}-{delivery.replace('+', '-static-')}"
@@ -425,6 +428,16 @@ def run(root, args, parser):
         with windows_build_lock(root), drive_environment(project, env) as drive:
             if target == "mac":
                 product = build_mac(project, env, args.variant)
+            elif target == "linux":
+                paths(env, project / ".tooling/bin", root / "src/third_party/ninja",
+                      root / "src/third_party/llvm-build/Release+Asserts/bin")
+                checked([sys.executable, "tools/drive_sdk.py", "build", "linux",
+                         "--mode", args.variant], project, env)
+                result = project / "apps/browser/build/linux/x64" / args.variant / "bundle"
+                for name in ("libarupa_kernel.so", "arupa_render", ".arupa-delivery-id"):
+                    if provenance.file_sha256(result / "arupa" / name) != provenance.file_sha256(sdk / "kernel" / name):
+                        raise ValueError(f"Linux 产物中的内核组件不匹配: {name}")
+                product = result / "ZhufengBrowser"
             else:
                 with cached_windows_drive(drive, env):
                     product = build_windows(project, sdk, env, args.variant)
