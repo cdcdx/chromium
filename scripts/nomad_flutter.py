@@ -180,16 +180,26 @@ def create_plugin_junctions(project, cache):
 def ensure_drive_checkout(cache, url, branch, commit, env):
     """Materialize Pub's revision directory before it reads nested pubspecs."""
     git = cache / "git"
+    # Pub also reads the bare mirror when a revision checkout already exists.
+    # Refresh only this branch and verify the requested object before Pub runs.
+    mirror = git / "cache" / ("photon-flutter-" + hashlib.sha1(url.encode()).hexdigest())
+    local = mirror.is_dir()
+    if local:
+        def in_mirror(*args):
+            return subprocess.run(["git", "--git-dir", mirror, *args],
+                                  capture_output=True, env=env).returncode == 0
+
+        probe = ("cat-file", "-e", commit + "^{commit}")
+        if not in_mirror(*probe):
+            print(f"[INFO] 更新网盘 Git 镜像 {branch} @ {commit[:12]}", flush=True)
+            ref = "refs/heads/" + branch
+            if not in_mirror("fetch", "--no-tags", "--", url, f"{ref}:{ref}") or not in_mirror(*probe):
+                raise ValueError(f"网盘 Git 镜像缺少提交 {commit[:12]}，请检查分支、网络和 Git 权限")
     checkout = git / f"photon-flutter-{commit}"
     if (checkout / ".git").is_dir():
         return
     if checkout.exists():
         raise ValueError(f"网盘缓存目录不完整，已保留现场: {checkout}")
-    # Pub names the bare mirror using SHA-1 of the original dependency URL.
-    mirror = git / "cache" / ("photon-flutter-" + hashlib.sha1(url.encode()).hexdigest())
-    local = mirror.is_dir() and subprocess.run(
-        ["git", "-C", mirror, "cat-file", "-e", commit + "^{commit}"],
-        capture_output=True, env=env).returncode == 0
     print(f"[INFO] 准备网盘提交 {commit[:12]}（{'本地 Git 镜像' if local else '远端分支'}）", flush=True)
     git.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=git, prefix=".drive-") as work:
