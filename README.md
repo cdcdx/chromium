@@ -221,9 +221,10 @@ VS/SDK 版本解析使用当前 Chromium 的 `build/vs_toolchain.py`，不在外
 | `build.sh` | `arupa_desktop` / `nomad_desktop` | linux | x86 / x64 / arm64 |
 | `build.sh` | `arupa_android` / `nomad_android` | android | x64 / arm64 |
 | `build.sh` | `nomad_flutter` | mac / win（Git Bash） | arm64 / x64 |
+| `build.sh` | `nomad_flutter` | linux | x64 已有 SDK 锁，arm64 需单独提供锁定交付 |
 
 在工作区根目录运行 `.\start.ps1 flutter`（Windows PowerShell）或 `bash start.sh flutter`（Bash）。
-macOS 默认为 Debug，Windows 默认为 Release，均使用 SIT 并包含网盘。
+macOS 默认为 Debug，Windows 和 Linux 默认为 Release，均使用 SIT 并包含网盘。
 Windows 构建会核对网盘 PC 分支的最新提交。新版本尚未检出时，脚本优先从 Pub 的 Git 镜像准备工作副本，镜像缺少该提交时从远端拉取。
 构建期间临时解析网盘依赖，结束后恢复原有 `pubspec.lock`。普通 PowerShell 缺少符号链接权限时，脚本会尝试用目录联接生成 Windows 插件链接。
 可用 `.\start.ps1 flutter debug` 或 `bash start.sh flutter release` 指定配置。
@@ -234,11 +235,12 @@ macOS 示例为 `dist/nomad-flutter-mac-arm64-154.0.8037.21-debug-1/ZhufengBrows
 交付目录内附 `build-manifest.json` 和 `SHA256SUMS.txt`。移动 Windows 应用时请保留整个目录。
 需要指定 SDK 时，可用 `.\build.ps1 nomad_flutter build package --delivery <目录>` 或 `bash build.sh nomad_flutter build package --delivery <目录>`。
 macOS Release 需要设置 `NOMAD_CODE_SIGN_IDENTITY`，使用 Developer ID Application 身份。
-先按 `nomad_flutter/README.md` 准备 Flutter 和平台依赖。Windows 可将 NuGet CLI 放在 `nomad_flutter/.tooling/bin`，将 x64 JDK 解压到 `nomad_flutter/.tooling/jdk`。将与 `nomad_flutter/tools/sdk-lock.json`
-匹配的静态 SDK 解压目录和同名 ZIP 放在 `dist/` 下。可通过 `--delivery` 指定其他位置的解压目录。
-入口会校验原始归档、文件清单、平台、交付号及 ABI。单独执行 `nomad_flutter build` 可以只编译，原始产物仍保留在
-`nomad_flutter/dist/ZhufengBrowser.app` 或
-`nomad_flutter/apps/browser/build/windows/x64/runner/<配置>/ZhufengBrowser.exe`。
+先按 `nomad_flutter/README.md` 准备 Flutter 和平台依赖。Windows 可将 NuGet CLI 放在 `nomad_flutter/.tooling/bin`，将 x64 JDK 解压到 `nomad_flutter/.tooling/jdk`。Flutter 在目标系统和 CPU 的原生宿主上编译。默认使用本机目标，也可通过 `build.ps1` 或 `build.sh` 显式指定 `--os` 和 `--arch`。
+入口按这两个参数从 `nomad_flutter/tools/sdk-lock.json` 的 `targets` 读取对应记录，包括交付号、ABI 和归档信息。将该记录指定的 ZIP 及同名解压目录放在 `dist/` 下。使用其他位置时通过 `--delivery` 指定解压目录，并将 ZIP 放在它旁边。
+入口会核对归档名称、大小与 SHA-256，以及解压后的文件清单、平台、CPU、交付号与 ABI。
+单独执行 `nomad_flutter build` 可以只编译。macOS 产物位于 `nomad_flutter/dist/ZhufengBrowser.app`，Windows 产物位于
+`nomad_flutter/apps/browser/build/windows/x64/runner/<配置>/ZhufengBrowser.exe`，Linux 产物位于
+`nomad_flutter/apps/browser/build/linux/<架构>/<配置>/bundle/browser`。
 
 桌面目标在相应系统宿主构建，同系统内可选择不同 CPU。Android 在 Linux 宿主构建。
 `arupa_desktop` 省略 `--os` / `--arch` 时默认当前系统、当前芯片；

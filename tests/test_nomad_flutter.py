@@ -59,24 +59,76 @@ class FlutterBuildTest(unittest.TestCase):
         (self.tools / "windows-package/tooling-lock.json").write_text(json.dumps({
             "sdkArchive": {"sha256": self.lock["archiveSha256"]}}))
 
+    def check(self, target="mac", arch="arm64"):
+        lock = flutter.select_sdk_lock(self.project, target, arch, self.version)
+        flutter.check_delivery(self.sdk, lock, target, arch, self.version)
+
+    def write_targets(self):
+        # Root-only checkouts do not include the product. Supply its public
+        # lock-reader interface so these tests exercise the build entry point.
+        (self.tools / "sdk_target.py").write_text(
+            "def sdk_target_from_lock(lock, os_name, arch):\n"
+            "    key = os_name + '-' + arch\n"
+            "    if key not in lock['targets']: raise ValueError(key)\n"
+            "    return lock['targets'][key]\n")
+        archive = {"name": self.zip.name, "size": self.zip.stat().st_size,
+                   "sha256": self.lock["archiveSha256"]}
+        record = {"deliveryId": self.delivery, "abi": "1.70", "archive": archive}
+        (self.tools / "sdk-lock.json").write_text(json.dumps({"targets": {"mac-arm64": record}}))
+        return record
+
+    def test_target_lock_requires_its_own_archive_and_abi(self):
+        record = self.write_targets()
+        self.check()
+        # Legacy records must never fill a gap in a new lock.
+        path = self.tools / "sdk-lock.json"
+        path.write_text(json.dumps({"targets": {"mac-arm64": record}, "windowsX64": self.lock}))
+        with self.assertRaisesRegex(ValueError, "win-x64"):
+            flutter.select_sdk_lock(self.project, "win", "x64", self.version)
+        with self.assertRaisesRegex(ValueError, "mac-x64"):
+            flutter.select_sdk_lock(self.project, "mac", "x64", self.version)
+        for field, bad in (("name", "another.zip"), ("size", self.zip.stat().st_size + 1),
+                           ("sha256", "0" * 64)):
+            with self.subTest(field=field), patch.dict(record["archive"], {field: bad}):
+                path.write_text(json.dumps({"targets": {"mac-arm64": record}}))
+                with self.assertRaises(ValueError):
+                    self.check()
+        with patch.dict(record, {"abi": "1.71"}):
+            path.write_text(json.dumps({"targets": {"mac-arm64": record}}))
+            with self.assertRaisesRegex(ValueError, "ABI"):
+                self.check()
+
+    def test_legacy_windows_and_linux_use_their_own_records(self):
+        path = self.tools / "sdk-lock.json"
+        data = json.loads(path.read_text())
+        data["windowsX64"]["abi"] = "1.71"
+        data["linuxX64"] = {**self.lock, "abi": "1.68", "archiveSha256": "b" * 64}
+        path.write_text(json.dumps(data))
+        (self.tools / "windows-package/tooling-lock.json").write_text(json.dumps({
+            "sdkArchive": {"name": "arupa-win-x64-1.2.3.4-static-102.zip",
+                           "size": 17, "sha256": "a" * 64}}))
+        for os_name, abi, digest in (("win", "1.71", "a"), ("linux", "1.68", "b")):
+            lock = flutter.select_sdk_lock(self.project, os_name, "x64", self.version)
+            self.assertEqual((lock["abi"], lock["archive"]["sha256"]), (abi, digest * 64))
+
     def test_only_matching_delivery_is_accepted(self):
-        flutter.check_delivery(self.sdk, self.project, "mac", self.version)
+        self.check()
         with self.assertRaises(ValueError):
-            flutter.check_delivery(self.sdk, self.project, "win", self.version)
+            self.check("win", "x64")
         for key, bad in (("abi", "1.65"), ("deliveryId", self.version + "+101"),
                          ("archiveSha256", "0" * 64)):
             with self.subTest(key=key), patch.dict(self.lock, {key: bad}):
                 self.write_lock()
                 with self.assertRaises(ValueError):
-                    flutter.check_delivery(self.sdk, self.project, "mac", self.version)
+                    self.check()
 
     def test_tamper_is_detected_even_when_zip_has_not_changed(self):
         (self.sdk / "kernel/.arupa-delivery-id").write_text("other")
         with self.assertRaisesRegex(RuntimeError, "SHA256 mismatch"):
-            flutter.check_delivery(self.sdk, self.project, "mac", self.version)
+            self.check()
         (self.sdk / "SHA256SUMS.txt").write_text("")
         with self.assertRaises(ValueError):
-            flutter.check_delivery(self.sdk, self.project, "mac", self.version)
+            self.check()
 
     def test_windows_local_tools_and_actual_output_are_checked(self):
         product = self.project / "apps/browser/build/windows/x64/runner/Release"
@@ -105,6 +157,41 @@ class FlutterBuildTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "arupa_kernel.dll"):
                 flutter.build_windows(self.project, self.sdk, env, "release")
             self.assertEqual(env["JAVA_HOME"], "configured")
+
+    def test_windows_permissions_follow_replaced_outputs_even_on_build_failure(self):
+        app = self.project / "apps/browser"
+        runtime = self.project / ".runtime/windows-x64/arupa"
+        config = app / ".dart_tool/package_config.json"
+        record = app / "build/windows/x64/runner/Release.drive.json"
+        for path in (config, record):
+            path.parent.mkdir(parents=True)
+            path.write_text("previous")
+
+        def build_step(command, *args, **kwargs):
+            if command[1] == "tools/build-windows-runtime.py":
+                runtime.mkdir(parents=True, exist_ok=True)
+            if command[1] == "tools/drive_sdk.py":
+                temporary = config.with_suffix(".tmp")
+                temporary.write_text("restored")
+                temporary.replace(config)
+                if fail:
+                    raise subprocess.CalledProcessError(1, command)
+                temporary = record.with_suffix(".tmp")
+                temporary.write_text("new")
+                temporary.replace(record)
+
+        with patch.object(flutter.shutil, "which", return_value="nuget"), \
+                patch.object(flutter, "checked", side_effect=build_step), \
+                patch.object(flutter.nomad, "inherit_published_permissions") as inherit:
+            fail = True
+            with self.assertRaises(subprocess.CalledProcessError):
+                flutter.build_windows(self.project, self.sdk, {"PATH": ""}, "release")
+            self.assertEqual([c.args[0] for c in inherit.call_args_list], [runtime, config])
+            inherit.reset_mock()
+            fail = False
+            with patch.object(flutter.provenance, "file_sha256", return_value="ok"):
+                flutter.build_windows(self.project, self.sdk, {"PATH": ""}, "release")
+            self.assertEqual([c.args[0] for c in inherit.call_args_list], [config, record])
 
     @unittest.skipUnless(os.name == "nt", "Windows workspace lock")
     def test_windows_build_waits_for_other_entry_and_releases_on_error(self):
@@ -137,6 +224,7 @@ with nomad_flutter.windows_build_lock(Path(sys.argv[1])):
     def preview(self, *args):
         out = io.StringIO()
         with patch.object(build, "ROOT", self.root), patch.object(build.F, "DRY_RUN", False), \
+                patch.object(build.F, "HOST_OS", "mac"), patch.object(build.platform, "machine", return_value="arm64"), \
                 patch.object(build.F, "chromium_version", return_value=self.version), \
                 redirect_stdout(out), redirect_stderr(out):
             self.assertEqual(build.main(["nomad_flutter", *args, "--dry-run"]), 0)
@@ -147,6 +235,57 @@ with nomad_flutter.windows_build_lock(Path(sys.argv[1])):
         self.assertIn("win/x64 release SIT", self.preview("build", "--os", "win"))
         self.assertIn("mac/arm64 release SIT", self.preview("--os", "mac", "--variant", "release"))
         self.assertIn("arupa-win-x64-1.2.3.4-static-102", self.preview("--os", "win"))
+
+    def test_cli_uses_each_platforms_unified_archive(self):
+        mac = self.write_targets()
+        targets = {"mac-arm64": mac}
+        for key, number in (("win-x64", 107), ("linux-x64", 104), ("linux-arm64", 105)):
+            targets[key] = {"deliveryId": f"{self.version}+{number}", "abi": "2.1",
+                            "archive": {"name": f"arupa-{key}-{self.version}-static-{number}.zip",
+                                        "size": 20, "sha256": "1" * 64}}
+        (self.tools / "sdk-lock.json").write_text(json.dumps({"targets": targets}))
+        (self.tools / "windows-package/tooling-lock.json").unlink()
+        for key, record in targets.items():
+            target, arch = key.split("-")
+            with self.subTest(key=key):
+                self.assertIn(record["archive"]["name"][:-4],
+                              self.preview("build", "--os", target, "--arch", arch))
+
+    def test_native_linux_arm_bundle_uses_the_selected_sdk_and_arch(self):
+        record = self.write_targets()
+        archive = f"arupa-linux-arm64-{self.version}-static-102"
+        record["archive"]["name"] = archive + ".zip"
+        (self.tools / "sdk-lock.json").write_text(json.dumps({"targets": {"linux-arm64": record}}))
+        sdk = self.root / "dist" / archive
+        kernel = sdk / "kernel"
+        kernel.mkdir(parents=True)
+        for name in ("libarupa_kernel.so", "arupa_render", ".arupa-delivery-id"):
+            (kernel / name).write_text(name)
+        bundle = self.project / "apps/browser/build/linux/arm64/release/bundle"
+        shutil.copytree(kernel, bundle / "data/arupa/kernel")
+        (bundle / "browser").write_bytes(b"runner")
+        with patch.object(build, "ROOT", self.root), patch.object(build.F, "HOST_OS", "linux"), \
+                patch.object(build.platform, "machine", return_value="aarch64"), \
+                patch.object(build.F, "chromium_version", return_value=self.version), \
+                patch.object(flutter, "check_delivery") as preflight, patch.object(flutter, "checked") as command:
+            self.assertEqual(build.main(["nomad_flutter", "build", "--arch", "arm64",
+                                         "--dist-dir", str(self.root / "dist")]), 0)
+            preflight.assert_called_once_with(sdk.resolve(), record, "linux", "arm64", self.version)
+            self.assertEqual(command.call_args.args[2]["ARUPA_TARGET_ARCH"], "arm64")
+
+    def test_foreign_cpu_is_never_used_to_label_a_native_build(self):
+        self.write_targets()
+        with patch.object(build, "ROOT", self.root), patch.object(build.F, "HOST_OS", "mac"), \
+                patch.object(build.platform, "machine", return_value="x86_64"), \
+                patch.object(build.F, "chromium_version", return_value=self.version), \
+                patch.object(flutter, "build_mac") as mac:
+            for flags, reason in (([], "构建器不支持 mac/x64"),
+                                  (["--arch", "arm64"], "需要对应系统和架构的宿主")):
+                with self.subTest(flags=flags), redirect_stderr(io.StringIO()) as error:
+                    with self.assertRaises(SystemExit):
+                        build.main(["nomad_flutter", "build", *flags])
+                    self.assertIn(reason, error.getvalue())
+            mac.assert_not_called()
 
     def test_flutter_delivery_preview(self):
         for platform, name in (("mac", "nomad-flutter-mac-arm64-1.2.3.4-debug"),
@@ -165,6 +304,7 @@ with nomad_flutter.windows_build_lock(Path(sys.argv[1])):
         desktop = dist / "nomad-win-x64-1.2.3.4-release-7"
         desktop.mkdir()
         with patch.object(build, "ROOT", self.root), patch.object(build.F, "HOST_OS", "win"), \
+                patch.object(build.platform, "machine", return_value="AMD64"), \
                 patch.object(build.F, "chromium_version", return_value=self.version), \
                 patch.object(flutter, "check_delivery"), patch.object(flutter, "build_windows", return_value=exe):
             for number in (1, 2):
@@ -186,6 +326,7 @@ with nomad_flutter.windows_build_lock(Path(sys.argv[1])):
         (app.parent / "old.app").mkdir()
         dist = self.root / "custom"
         with patch.object(build, "ROOT", self.root), patch.object(build.F, "HOST_OS", "mac"), \
+                patch.object(build.platform, "machine", return_value="arm64"), \
                 patch.object(build.F, "chromium_version", return_value=self.version), \
                 patch.object(flutter, "check_delivery"), patch.object(flutter, "build_mac", return_value=app), \
                 patch.object(build.F, "run") as run, patch("nomad.has_ditto", return_value=False):
@@ -201,6 +342,7 @@ with nomad_flutter.windows_build_lock(Path(sys.argv[1])):
         (release / "ZhufengBrowser.exe").write_bytes(b"old")
         failure = subprocess.CalledProcessError(23, "flutter")
         with patch.object(build, "ROOT", self.root), patch.object(build.F, "HOST_OS", "win"), \
+                patch.object(build.platform, "machine", return_value="AMD64"), \
                 patch.object(build.F, "chromium_version", return_value=self.version), \
                 patch.object(flutter, "check_delivery"), patch.object(flutter, "build_windows", side_effect=failure), \
                 patch.object(flutter, "package") as package:

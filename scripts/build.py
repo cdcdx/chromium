@@ -490,9 +490,11 @@ def main(argv=None):
     args = p.parse_args(argv)
     F.DRY_RUN = args.dry_run
     project = ALIASES.get(args.project, args.project)
+    machine = (os.environ.get("PROCESSOR_ARCHITEW6432") if F.HOST_OS == "win" else None) or platform.machine()
+    host_cpu = {"aarch64": "arm64", "amd64": "x64", "x86_64": "x64", "i386": "x86", "i686": "x86"}.get(machine.lower(), machine.lower())
     if project == "nomad_flutter":
         import nomad_flutter
-        return nomad_flutter.run(ROOT, args, p)
+        return nomad_flutter.run(ROOT, args, p, host_cpu)
     if args.env is None:
         args.env = "prod" if project in ("nomad_desktop", "panda_desktop") else "test"
     # 浏览器工程与内核工程按前缀区分：arupa_* 是内核，nomad_* 是浏览器外壳。
@@ -510,8 +512,6 @@ def main(argv=None):
         if args.env == "test" and not args.no_netdisk:
             F.log("Panda 测试包跳过熊猫网盘；网盘随生产包交付")
             args.no_netdisk = True
-    machine = (os.environ.get("PROCESSOR_ARCHITEW6432") if F.HOST_OS == "win" else None) or platform.machine()
-    host_cpu = {"aarch64": "arm64", "amd64": "x64", "x86_64": "x64", "i386": "x86", "i686": "x86"}.get(machine.lower(), machine.lower())
     arch = args.arch or ("all" if project == "arupa_android" else "arm64" if is_android else host_cpu)
     try:
         arches = architectures(target_os, arch)

@@ -6,11 +6,13 @@ import glob
 import hashlib
 import json
 import os
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1139,6 +1141,29 @@ def inherit_published_permissions(path):
     # children. Do not reset ACLs recursively or change private staging.
     if F.IS_WIN and not F.DRY_RUN:
         F.run(['icacls', str(path), '/inheritance:e'])
+
+
+@contextmanager
+def inherit_replaced_permissions(*paths):
+    # A child build may restore a generated file via os.replace even on
+    # failure. Only update new filesystem objects, never links or old outputs.
+    def identity(path):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return None
+        return info.st_dev, info.st_ino
+
+    before = {path: identity(path) for path in paths}
+    try:
+        yield
+    finally:
+        for path, previous in before.items():
+            current = identity(path)
+            if current is not None and current != previous:
+                inherit_published_permissions(path)
 
 
 def save_output(payload, output):
