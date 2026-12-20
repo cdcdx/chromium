@@ -44,7 +44,7 @@ exit 0
             with self.subTest(options=options):
                 result, calls = self.run_start('FlUtTeR', *options)
                 self.assertEqual(0, result.returncode, result.stderr)
-                self.assertEqual([f'build nomad_flutter build package --variant {variant}'], calls)
+                self.assertEqual([f'build nomad_flutter build package --variant {variant} --sync-sdk'], calls)
 
     def test_flutter_rejects_environments_packaging_and_unknown_variants(self):
         for options in (('prod',), ('profile',), ('debug', 'test'), ('release', 'prod'), ('--zip',), ('--dmg',)):
@@ -60,7 +60,7 @@ exit 0
         self.assertEqual([], calls)
         result, calls = self.run_start('flutter', lock_owner=2147483647, fail_build=True)
         self.assertEqual(23, result.returncode, result.stderr)
-        self.assertEqual(['build nomad_flutter build package --variant release'], calls)
+        self.assertEqual(['build nomad_flutter build package --variant release --sync-sdk'], calls)
 
     def test_browsers_default_to_production_directory(self):
         for product in ('nomad', 'panda'):

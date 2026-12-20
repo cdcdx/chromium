@@ -221,10 +221,22 @@ VS/SDK 版本解析使用当前 Chromium 的 `build/vs_toolchain.py`，不在外
 | `build.sh` | `arupa_desktop` / `nomad_desktop` | linux | x86 / x64 / arm64 |
 | `build.sh` | `arupa_android` / `nomad_android` | android | x64 / arm64 |
 | `build.sh` | `nomad_flutter` | mac / win（Git Bash） | arm64 / x64 |
-| `build.sh` | `nomad_flutter` | linux | x64 已有 SDK 锁，arm64 需单独提供锁定交付 |
+| `build.sh` | `nomad_flutter` | linux | x64 / arm64（需有对应架构的 SDK 交付） |
 
 在工作区根目录运行 `.\start.ps1 flutter`（Windows PowerShell）或 `bash start.sh flutter`（Bash）。
 macOS 默认为 Debug，Windows 和 Linux 默认为 Release，均使用 SIT 并包含网盘。
+
+两个入口会自动同步内核。请将可信的静态 SDK 解压目录及同名 ZIP 一起放入 `dist/`。
+脚本匹配本机系统、CPU 和 `src/chrome/VERSION`，按 `arupa-<系统>-<架构>-<版本>-static-<序号>` 的数字序号选择最新交付。
+最高序号缺少目录或 ZIP、归档与解压内容不一致、交付标记或 ABI 无效时，构建会停止并保留原锁文件。
+即使序号不变，重新打包后的哈希也会重新核对。校验通过后，脚本在编译前更新 `nomad_flutter/tools/sdk-lock.json`
+中当前目标的交付号、ABI、默认路径和归档信息。Windows 同时更新沙箱构建 ID 及内核、宿主、渲染进程的 SHA-256。
+旧版 Windows 项目的归档信息保存在 `tools/windows-package/tooling-lock.json`。内容一致时跳过写入。
+
+同步会信任选中的本地交付，文件校验只能确认包内一致性。需要严格使用已有锁值时，直接运行
+`.\build.ps1 nomad_flutter build package` 或 `bash build.sh nomad_flutter build package`。
+给这两个命令追加 `--sync-sdk --dry-run` 可以查看自动选择结果，不修改文件。仅追加 `--sync-sdk` 则执行同步并构建。
+
 Windows 构建会核对网盘 PC 分支的最新提交。新版本尚未检出时，脚本优先从 Pub 的 Git 镜像准备工作副本，镜像缺少该提交时从远端拉取。
 构建期间临时解析网盘依赖，结束后恢复原有 `pubspec.lock`。普通 PowerShell 缺少符号链接权限时，脚本会尝试用目录联接生成 Windows 插件链接。
 可用 `.\start.ps1 flutter debug` 或 `bash start.sh flutter release` 指定配置。
@@ -236,7 +248,7 @@ macOS 示例为 `dist/nomad-flutter-mac-arm64-154.0.8037.21-debug-1/ZhufengBrows
 需要指定 SDK 时，可用 `.\build.ps1 nomad_flutter build package --delivery <目录>` 或 `bash build.sh nomad_flutter build package --delivery <目录>`。
 macOS Release 需要设置 `NOMAD_CODE_SIGN_IDENTITY`，使用 Developer ID Application 身份。
 先按 `nomad_flutter/README.md` 准备 Flutter 和平台依赖。Windows 可将 NuGet CLI 放在 `nomad_flutter/.tooling/bin`，将 x64 JDK 解压到 `nomad_flutter/.tooling/jdk`。Flutter 在目标系统和 CPU 的原生宿主上编译。默认使用本机目标，也可通过 `build.ps1` 或 `build.sh` 显式指定 `--os` 和 `--arch`。
-入口按这两个参数从 `nomad_flutter/tools/sdk-lock.json` 的 `targets` 读取对应记录，包括交付号、ABI 和归档信息。将该记录指定的 ZIP 及同名解压目录放在 `dist/` 下。使用其他位置时通过 `--delivery` 指定解压目录，并将 ZIP 放在它旁边。
+直接构建默认从 `nomad_flutter/tools/sdk-lock.json` 的 `targets` 读取对应记录，包括交付号、ABI 和归档信息。使用其他位置时通过 `--delivery` 指定锁定 SDK 的解压目录，并将 ZIP 放在它旁边。`--delivery` 和 `--sync-sdk` 不能同时使用。
 入口会核对归档名称、大小与 SHA-256，以及解压后的文件清单、平台、CPU、交付号与 ABI。
 单独执行 `nomad_flutter build` 可以只编译。macOS 产物位于 `nomad_flutter/dist/ZhufengBrowser.app`，Windows 产物位于
 `nomad_flutter/apps/browser/build/windows/x64/runner/<配置>/ZhufengBrowser.exe`，Linux 产物位于

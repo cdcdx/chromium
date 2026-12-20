@@ -118,7 +118,7 @@ function Show-Usage {
 用法: .\start.ps1 [命令] [构建配置] [后端环境] [--zip]
 
   arupa                             编译 + 打包 arupa 内核
-  flutter [release|debug]           编译 Nomad Flutter 到 dist/nomad-flutter-*（默认 release，SIT，包含网盘）
+  flutter [release|debug]           同步 dist 最新匹配的 SDK 锁，编译到 dist/nomad-flutter-*（默认 release，SIT，包含网盘）
   nomad [release|debug] [test|prod] 编译 + 打包 nomad（默认 release + prod）
   panda [release|debug] [test|prod]  编译 + 打包 panda（默认 release + prod）
   publish                           推送 arupa 交付包
@@ -149,7 +149,7 @@ if ($NeedsLock) { Enter-BuildLock }
 try {
     switch ($Command) {
         'flutter' {
-            Invoke-Step "nomad_flutter build + package ($Variant, SIT)" @('build', 'nomad_flutter', 'build', 'package', '--variant', $Variant)
+            Invoke-Step "nomad_flutter build + package ($Variant, SIT)" @('build', 'nomad_flutter', 'build', 'package', '--variant', $Variant, '--sync-sdk')
         }
         'arupa' {
             Invoke-ArupaBuild

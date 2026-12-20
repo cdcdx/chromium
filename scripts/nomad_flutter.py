@@ -1,14 +1,13 @@
 """Build the desktop Flutter browser against a verified local Arupa delivery."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import errno
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import runpy
 import shutil
 import subprocess
 import sys
@@ -21,65 +20,9 @@ import fetch
 import nomad
 import source_provenance as provenance
 from apple_tools import prepare_mac_toolchain
+from nomad_flutter_sdk import check_delivery, latest_sdk, read_json, replace_lock, select_sdk_lock, sync_sdk
 
 BUILDER_ARCHES = {"mac": ("arm64",), "win": ("x64",), "linux": ("x64", "arm64")}
-
-
-def read_json(path):
-    return json.loads(path.read_text(encoding="utf-8-sig"))
-
-
-def select_sdk_lock(project, target, arch, version):
-    document = read_json(project / "tools/sdk-lock.json")
-    key = f"{target}-{arch}"
-    if "targets" in document:
-        reader = runpy.run_path(str(project / "tools/sdk_target.py"))
-        record = reader["sdk_target_from_lock"](document, target, arch)
-    else:
-        # Older product checkouts kept the Mac lock at the top level and
-        # placed the Windows ZIP identity in the packaging toolchain lock.
-        old_keys = {"win-x64": "windowsX64", "linux-x64": "linuxX64"}
-        record = document if key == "mac-arm64" else document.get(old_keys.get(key))
-        if not record:
-            raise ValueError(f"SDK 锁缺少目标 {key}")
-        archive = (read_json(project / "tools/windows-package/tooling-lock.json")["sdkArchive"]
-                   if key == "win-x64" else {"sha256": record["archiveSha256"]})
-        name = f"arupa-{key}-{record['deliveryId'].replace('+', '-static-')}.zip"
-        if archive.get("name", name) != name:
-            raise ValueError(f"SDK 锁 {key} 的归档名与交付号不同，要求 {name}")
-        record = {**record, "archive": {**archive, "name": name}}
-    if not record["deliveryId"].startswith(version + "+"):
-        raise ValueError(f"Chromium {version} 与锁定内核 {record['deliveryId']} 版本不同")
-    return record
-
-
-def check_delivery(sdk, lock, target, arch, version):
-    delivery = lock["deliveryId"]
-    info = lock["archive"]
-    bundle = Path(str(sdk) + ".zip")
-    key = f"{target}-{arch}"
-    if bundle.name != info["name"]:
-        raise ValueError(f"{key} SDK ZIP 文件名与锁定版本不同：应为 {info['name']}，实际 {bundle.name}")
-    size = bundle.stat().st_size
-    if "size" in info and size != info["size"]:
-        raise ValueError(f"{key} SDK ZIP 大小与锁定版本不同：{bundle.name}，"
-                         f"期望 {info['size']} 字节，实际 {size} 字节")
-    actual = provenance.file_sha256(bundle)
-    if actual != info["sha256"]:
-        raise ValueError(f"{key} SDK ZIP SHA-256 与锁定版本不同：{bundle.name}，"
-                         f"期望 {info['sha256']}，实际 {actual}")
-    with zipfile.ZipFile(bundle) as archive:
-        manifest = archive.read(sdk.name + "/SHA256SUMS.txt")
-        if manifest != (sdk / "SHA256SUMS.txt").read_bytes():
-            raise ValueError("SDK 解压清单与锁定 ZIP 不一致")
-    record = provenance.kernel_delivery_provenance(sdk)
-    marker = (sdk / "kernel/.arupa-delivery-id").read_text(encoding="utf-8").strip()
-    identity = read_json(sdk / "source-provenance.json")["identity"]
-    expected = {"project": "arupa_desktop", "version": version, "os": target,
-                "arch": arch, "link": "static"}
-    if marker != delivery or record["source"]["abi"] != lock["abi"] or identity != expected:
-        raise ValueError(f"SDK 平台、交付号或 ABI 不匹配，要求 {target} {delivery} ABI {lock['abi']}")
-    print(f"[INFO] {target} Arupa {marker} ABI {lock['abi']} 校验通过", flush=True)
 
 
 def checked(command, cwd, env, *, retry_plugin_links=False):
@@ -245,20 +188,6 @@ def ensure_drive_checkout(cache, url, branch, commit, env):
         # A partial checkout must never be visible to another Pub process.
         stage.rename(checkout)
         nomad.inherit_published_permissions(checkout)
-
-
-def replace_lock(path, expected, content):
-    # A sibling file inherits the workspace ACL, unlike a private temp folder.
-    stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
-    temporary = Path(stream.name)
-    try:
-        with stream:
-            stream.write(content)
-        if path.read_bytes() != expected:
-            raise ValueError("另一进程修改了 pubspec.lock，已保留现场")
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 @contextmanager
@@ -447,52 +376,64 @@ def run(root, args, parser, host_cpu):
     version = fetch.chromium_version()
     if args.ver and args.ver != version:
         parser.error("指定版本与 Chromium 版本不一致")
-    try:
-        lock = select_sdk_lock(project, target, arch, version)
-    except (OSError, KeyError, TypeError, ValueError) as exc:
-        parser.error(f"读取 {target}/{arch} SDK 锁失败: {exc}")
-    delivery = lock["deliveryId"]
-    name = Path(lock["archive"]["name"]).stem
-    sdk = (args.delivery or args.dist_dir / name).resolve()
+    if not args.dry_run and (target, arch) != (fetch.HOST_OS, host_cpu):
+        parser.error(f"nomad_flutter {target}/{arch} 需要对应系统和架构的宿主，当前为 {fetch.HOST_OS}/{host_cpu}")
     identity = {"project": "nomad_flutter", "os": target, "arch": arch,
                 "version": version, "variant": args.variant, "env": "test"}
-    print(f"[INFO] nomad_flutter {target}/{arch} {args.variant} SIT SDK {sdk}", flush=True)
-    if args.dry_run:
-        if "package" in args.actions:
-            print(f"[INFO] {args.dist_dir / nomad.delivery_base(identity)}-{args.num or '<n>'}")
-        return 0
-    if (target, arch) != (fetch.HOST_OS, host_cpu):
-        parser.error(f"nomad_flutter {target}/{arch} 需要对应系统和架构的宿主，当前为 {fetch.HOST_OS}/{host_cpu}")
-    env = dict(os.environ, ARUPA_SDK_ROOT=str(sdk), ARUPA_TARGET_ARCH=arch, PYTHONUTF8="1")
-    env.setdefault("FLUTTER_ROOT", str(project / ".tooling/flutter-sdk"))
-    paths(env, Path(env["FLUTTER_ROOT"]) / "bin")
     try:
-        check_delivery(sdk, lock, target, arch, version)
-        with windows_build_lock(root), drive_environment(project, env) as drive:
-            if target == "mac":
-                product = build_mac(project, env, args.variant)
-            elif target == "linux":
-                paths(env, project / ".tooling/bin", root / "src/third_party/ninja",
-                      root / "src/third_party/llvm-build/Release+Asserts/bin")
-                checked([sys.executable, "tools/drive_sdk.py", "build", "linux",
-                         "--mode", args.variant], project, env)
-                result = project / "apps/browser/build/linux" / arch / args.variant / "bundle"
-                product, kernel = result / "browser", result / "data/arupa/kernel"
-                if not product.exists() and (result / "ZhufengBrowser").is_file():
-                    product, kernel = result / "ZhufengBrowser", result / "arupa"
-                for name in ("libarupa_kernel.so", "arupa_render", ".arupa-delivery-id"):
-                    if provenance.file_sha256(kernel / name) != provenance.file_sha256(sdk / "kernel" / name):
-                        raise ValueError(f"Linux 产物中的内核组件不匹配: {name}")
+        with nullcontext() if args.dry_run else windows_build_lock(root):
+            if args.sync_sdk:
+                sdk, delivery = latest_sdk(args.dist_dir, target, arch, version)
             else:
-                with cached_windows_drive(drive, env):
-                    product = build_windows(project, sdk, env, args.variant)
-            if not product.exists():
-                raise ValueError(f"缺少浏览器产物 {product}")
-            if "package" in args.actions:
-                product = package(root, args, product, identity, delivery)
+                lock = select_sdk_lock(project, target, arch, version)
+                delivery = lock["deliveryId"]
+                sdk = (args.delivery or args.dist_dir / Path(lock["archive"]["name"]).stem).resolve()
+            print(f"[INFO] nomad_flutter {target}/{arch} {args.variant} SIT SDK {sdk}", flush=True)
+            if args.dry_run:
+                if args.sync_sdk:
+                    print(f"[INFO] 将校验并同步 {target}-{arch} SDK 锁至 {delivery}")
+                if "package" in args.actions:
+                    print(f"[INFO] {args.dist_dir / nomad.delivery_base(identity)}-{args.num or '<n>'}")
+                return 0
+            if args.sync_sdk:
+                sync_sdk(project, sdk, target, arch, version, delivery)
+            else:
+                check_delivery(sdk, lock, target, arch, version)
+            product = _build(root, args, identity, sdk, delivery)
     except subprocess.CalledProcessError as exc:
         return exc.returncode or 1
-    except (OSError, RuntimeError, ValueError, KeyError, zipfile.BadZipFile) as exc:
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as exc:
         parser.error(str(exc))
     print(f"[INFO] {product}")
     return 0
+
+
+def _build(root, args, identity, sdk, delivery):
+    project = root / "nomad_flutter"
+    target, arch = identity["os"], identity["arch"]
+    env = dict(os.environ, ARUPA_SDK_ROOT=str(sdk), ARUPA_TARGET_ARCH=arch, PYTHONUTF8="1")
+    env.setdefault("FLUTTER_ROOT", str(project / ".tooling/flutter-sdk"))
+    paths(env, Path(env["FLUTTER_ROOT"]) / "bin")
+    with drive_environment(project, env) as drive:
+        if target == "mac":
+            product = build_mac(project, env, args.variant)
+        elif target == "linux":
+            paths(env, project / ".tooling/bin", root / "src/third_party/ninja",
+                  root / "src/third_party/llvm-build/Release+Asserts/bin")
+            checked([sys.executable, "tools/drive_sdk.py", "build", "linux",
+                     "--mode", args.variant], project, env)
+            result = project / "apps/browser/build/linux" / arch / args.variant / "bundle"
+            product, kernel = result / "browser", result / "data/arupa/kernel"
+            if not product.exists() and (result / "ZhufengBrowser").is_file():
+                product, kernel = result / "ZhufengBrowser", result / "arupa"
+            for name in ("libarupa_kernel.so", "arupa_render", ".arupa-delivery-id"):
+                if provenance.file_sha256(kernel / name) != provenance.file_sha256(sdk / "kernel" / name):
+                    raise ValueError(f"Linux 产物中的内核组件不匹配: {name}")
+        else:
+            with cached_windows_drive(drive, env):
+                product = build_windows(project, sdk, env, args.variant)
+        if not product.exists():
+            raise ValueError(f"缺少浏览器产物 {product}")
+        if "package" in args.actions:
+            product = package(root, args, product, identity, delivery)
+    return product

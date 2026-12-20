@@ -1,0 +1,257 @@
+"""Offline Arupa deliveries for the two Flutter start commands."""
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import build
+import nomad_flutter as flutter
+import nomad_flutter_sdk as sdk
+from source_provenance import file_sha256
+
+
+class FlutterSdkSyncTest(unittest.TestCase):
+    version = "1.2.3.4"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.dist = self.root / "local SDKs"
+        self.project = self.root / "nomad_flutter"
+        self.tools = self.project / "tools"
+        self.tools.mkdir(parents=True)
+        self.path = self.tools / "sdk-lock.json"
+        self.old = {"deliveryId": "1.2.3.4+9", "abi": "1.60", "custom": "preserve"}
+        self.mac = {"referenceCommit": "ref", "deliveryId": "1.2.3.4+10"}
+        self.write(self.path, {"flutterVersion": "stable", "targets": {
+            "win-x64": self.old, "mac-arm64": self.mac}})
+        (self.tools / "sdk_target.py").write_text(
+            "def sdk_target_from_lock(lock, target, arch):\n"
+            "    return lock['targets'][target + '-' + arch]\n")
+
+    @staticmethod
+    def write(path, value):
+        path.write_text(json.dumps(value), encoding="utf-8")
+
+    @staticmethod
+    def archive(folder, corrupt=None):
+        with zipfile.ZipFile(str(folder) + ".zip", "w") as archive:
+            for path in folder.rglob("*"):
+                if path.is_file():
+                    data = b"changed" if path.name == corrupt else path.read_bytes()
+                    archive.writestr(path.relative_to(folder.parent).as_posix(), data)
+
+    def delivery(self, number, target="win", arch="x64", *, contents=b"kernel", marker=None,
+                 identity=None, sandbox="a" * 64):
+        folder = self.dist / f"arupa-{target}-{arch}-{self.version}-static-{number}"
+        kernel = folder / "kernel"
+        kernel.mkdir(parents=True, exist_ok=True)
+        (folder / "include").mkdir(exist_ok=True)
+        (folder / "include/arupa_kernel_capi.h").write_text(
+            "#define ARUPA_KERNEL_ABI_MAJOR 1\n#define ARUPA_KERNEL_ABI_MINOR 73\n")
+        (kernel / ".arupa-delivery-id").write_text(marker or f"{self.version}+{number}")
+        binaries = {"win": ["arupa_kernel.dll", "arupa_render.exe", "arupa_kernel_host.exe"],
+                    "mac": ["libarupa_kernel.dylib", "arupa_render"],
+                    "linux": ["libarupa_kernel.so", "arupa_render"]}[target]
+        if target == "win":
+            (kernel / ".arupa-sandbox-build-id").write_text(sandbox)
+        for name in binaries:
+            (kernel / name).write_bytes(contents + name.encode())
+        if target == "win":
+            self.write(folder / "transfer-abi.json", {
+                "sha256": file_sha256(kernel / "arupa_kernel.dll"),
+                "childBootstrap": {"sandboxBuildId": sandbox}})
+        self.write(folder / "source-provenance.json", {
+            "schema": 2, "source": {"abi": "1.73"},
+            "artifacts": {name: file_sha256(kernel / name) for name in binaries},
+            "identity": {"project": "arupa_desktop", "os": identity or target, "arch": arch,
+                         "link": "static", "version": self.version}})
+        sums = folder / "SHA256SUMS.txt"
+        sums.write_text("".join(f"{file_sha256(f)}  {f.relative_to(folder).as_posix()}\n"
+                                for f in sorted(folder.rglob("*")) if f.is_file() and f != sums))
+        self.archive(folder)
+        return folder
+
+    def sync(self, target="win", arch="x64"):
+        selected, delivery = sdk.latest_sdk(self.dist, target, arch, self.version)
+        sdk.sync_sdk(self.project, selected, target, arch, self.version, delivery)
+        return sdk.select_sdk_lock(self.project, target, arch, self.version)
+
+    def test_latest_numeric_target_and_same_number_rebuild(self):
+        current = self.delivery(103)
+        self.delivery(99)
+        self.delivery(120, "linux")
+        self.delivery(200, "mac", "arm64")
+        for name in ("arupa-win-arm64-1.2.3.4-static-111", "arupa-win-x64-2.0.0.0-static-120",
+                     "arupa-win-x64-1.2.3.4-static-300.tmp", "arupa-win-x64-1.2.3.4-dynamic-333"):
+            (self.dist / name).mkdir()
+        new = self.sync()
+        self.assertEqual(new["deliveryId"], "1.2.3.4+103")
+        self.assertEqual(new["abi"], "1.73")
+        self.assertEqual(new["custom"], "preserve")
+        self.assertEqual(new["defaultSdkPath"], ".tooling/sdks/" + current.name)
+        archive = Path(str(current) + ".zip")
+        self.assertEqual(new["archive"], {"name": archive.name, "size": archive.stat().st_size,
+                                          "sha256": file_sha256(archive)})
+        for filename, field in (("arupa_kernel.dll", "kernelSha256"), ("arupa_render.exe", "rendererSha256"),
+                                ("arupa_kernel_host.exe", "hostSha256")):
+            self.assertEqual(new[field], file_sha256(current / "kernel" / filename))
+        self.assertEqual(new["sandboxBuildId"], "a" * 64)
+        self.delivery(103, contents=b"rebuilt", sandbox="b" * 64)
+        updated = self.sync()
+        self.assertNotEqual(updated["kernelSha256"], new["kernelSha256"])
+        self.assertNotEqual(updated["archive"]["sha256"], new["archive"]["sha256"])
+        self.assertEqual(updated["sandboxBuildId"], "b" * 64)
+        data = sdk.read_json(self.path)
+        self.assertEqual(data["targets"]["mac-arm64"], self.mac)
+        self.assertEqual(data["flutterVersion"], "stable")
+        with patch.object(sdk.os, "replace") as replace:
+            self.sync()
+            replace.assert_not_called()
+
+    def test_mac_and_linux_use_distinct_versions(self):
+        self.delivery(107, "mac", "arm64")
+        self.delivery(110, "linux", "arm64")
+        self.delivery(115, "linux")
+        self.sync("mac", "arm64")
+        self.sync("linux", "arm64")
+        self.sync("linux")
+        records = sdk.read_json(self.path)["targets"]
+        for key, number in (("mac-arm64", 107), ("linux-arm64", 110), ("linux-x64", 115)):
+            self.assertEqual(records[key]["deliveryId"], f"{self.version}+{number}")
+            self.assertNotIn("hostSha256", records[key])
+        self.assertEqual(records["mac-arm64"]["referenceCommit"], "ref")
+        self.assertEqual(records["win-x64"], self.old)
+
+    def test_invalid_latest_never_overwrites_lock_or_falls_back(self):
+        original = self.path.read_bytes()
+        self.delivery(90)
+        bad = self.delivery(91)
+        (bad / "kernel/arupa_kernel.dll").write_bytes(b"damaged")
+        with self.assertRaisesRegex(RuntimeError, "SHA256 mismatch"):
+            self.sync()
+        self.archive(self.delivery(92), corrupt="arupa_kernel.dll")
+        with self.assertRaisesRegex(ValueError, "ZIP.*arupa_kernel.dll"):
+            self.sync()
+        self.delivery(93, marker="1.2.3.4+9")
+        with self.assertRaisesRegex(ValueError, "ABI"):
+            self.sync()
+        self.delivery(94, identity="mac")
+        with self.assertRaisesRegex(ValueError, "ABI"):
+            self.sync()
+        self.delivery(95, sandbox="invalid")
+        with self.assertRaisesRegex(ValueError, "沙箱"):
+            self.sync()
+        (self.dist / "arupa-win-x64-1.2.3.4-static-96").mkdir()
+        with self.assertRaisesRegex(ValueError, "96.*ZIP"):
+            self.sync()
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def test_legacy_windows_pair_rolls_back_if_second_write_fails(self):
+        tools = self.tools / "windows-package/tooling-lock.json"
+        tools.parent.mkdir()
+        self.write(self.path, {**self.mac, "windowsX64": self.old})
+        self.write(tools, {"inno": {"version": 8}, "sdkArchive": {"name": "old.zip"}})
+        self.delivery(103)
+        old_files = [p.read_bytes() for p in (self.path, tools)]
+        replace = os.replace
+
+        def fail_second(source, dest):
+            if dest == tools:
+                raise PermissionError("read-only")
+            replace(source, dest)
+
+        with patch.object(sdk.os, "replace", side_effect=fail_second):
+            with self.assertRaisesRegex(PermissionError, "read-only"):
+                self.sync()
+        self.assertEqual([p.read_bytes() for p in (self.path, tools)], old_files)
+        record = self.sync()
+        self.assertEqual(record["deliveryId"], "1.2.3.4+103")
+        self.assertEqual(sdk.read_json(tools)["inno"], {"version": 8})
+        self.assertEqual(sdk.read_json(tools)["sdkArchive"], record["archive"])
+        self.assertEqual(sdk.read_json(self.path)["deliveryId"], self.mac["deliveryId"])
+
+    def test_legacy_mac_and_linux_leave_other_targets_alone(self):
+        self.write(self.path, {**self.mac, "windowsX64": self.old, "linuxX64": self.old})
+        mac = self.delivery(106, "mac", "arm64")
+        linux = self.delivery(98, "linux")
+        self.sync("mac", "arm64")
+        self.sync("linux")
+        data = sdk.read_json(self.path)
+        self.assertEqual(data["archiveSha256"], file_sha256(Path(str(mac) + ".zip")))
+        self.assertEqual(data["linuxX64"]["archiveSha256"], file_sha256(Path(str(linux) + ".zip")))
+        self.assertEqual(data["windowsX64"], self.old)
+
+    def test_rejects_zip_replaced_during_verification(self):
+        original = self.path.read_bytes()
+        sdk_dir = self.delivery(103)
+        archive = Path(str(sdk_dir) + ".zip")
+        verify = sdk.provenance.kernel_delivery_provenance
+
+        def repack(folder):
+            result = verify(folder)
+            with archive.open("ab") as stream:
+                stream.write(b"changed")
+            return result
+
+        with patch.object(sdk.provenance, "kernel_delivery_provenance", side_effect=repack):
+            with self.assertRaisesRegex(ValueError, "ZIP 已更改"):
+                self.sync()
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def test_concurrent_lock_edit_is_preserved(self):
+        self.delivery(105)
+        verify = sdk._verify
+
+        def concurrent(*args):
+            result = verify(*args)
+            self.path.write_bytes(b'{"new": true}')
+            return result
+
+        with patch.object(sdk, "_verify", side_effect=concurrent):
+            with self.assertRaisesRegex(ValueError, "同步期间"):
+                self.sync()
+        self.assertEqual(sdk.read_json(self.path), {"new": True})
+
+    def test_sync_only_on_request_and_before_build(self):
+        selected = self.delivery(108)
+        original = self.path.read_bytes()
+        args = ["nomad_flutter", "build", "package", "--dist-dir", str(self.dist)]
+        with patch.object(build, "ROOT", self.root), patch.object(build.F, "HOST_OS", "win"), \
+                patch.object(build.F, "DRY_RUN", False), patch.object(build.platform, "machine", return_value="AMD64"), \
+                patch.object(build.F, "chromium_version", return_value=self.version), \
+                patch.object(flutter, "_build") as compile_app, redirect_stdout(io.StringIO()) as log, \
+                redirect_stderr(io.StringIO()):
+            self.assertEqual(build.main([*args, "--sync-sdk", "--dry-run"]), 0)
+            self.assertIn(selected.name, log.getvalue())
+            with self.assertRaises(SystemExit):
+                build.main([*args, "--sync-sdk", "--delivery", str(selected)])
+            with self.assertRaises(SystemExit):
+                build.main([*args, "--sync-sdk", "--os", "mac", "--arch", "arm64"])
+            with self.assertRaises(SystemExit):
+                build.main([*args, "--delivery", str(selected)])
+            self.assertEqual(self.path.read_bytes(), original)
+            compile_app.assert_not_called()
+
+            def check_build(root, args, identity, path, delivery):
+                self.assertEqual(path, selected.resolve())
+                self.assertEqual(delivery, "1.2.3.4+108")
+                lock = sdk.select_sdk_lock(self.project, "win", "x64", self.version)
+                self.assertEqual(lock["deliveryId"], delivery)
+                return "ok"
+
+            compile_app.side_effect = check_build
+            self.assertEqual(build.main([*args, "--sync-sdk"]), 0)
+            compile_app.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

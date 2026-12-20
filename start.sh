@@ -108,7 +108,7 @@ usage() {
 用法: ./start.sh [命令] [构建配置] [后端环境] [--dmg|--zip]
 
   arupa                            编译 + 打包 arupa 内核
-  flutter [release|debug]          编译 Nomad Flutter 到 dist/nomad-flutter-*（macOS 默认 debug，Windows 默认 release，SIT）
+  flutter [release|debug]          同步 dist 最新匹配的 SDK 锁，编译到 dist/nomad-flutter-*（macOS 默认 debug，其余 release，SIT）
   nomad [release|debug] [test|prod] 编译 + 打包 Nomad（默认 release + prod）
   panda [release|debug] [test|prod] 编译 + 打包 Panda（默认 release + prod，macOS 仅 release）
   publish                          推送 arupa 交付包
@@ -179,7 +179,7 @@ case "$cmd" in
         variant="$(lower "${2:-$default_variant}")"
         check_variant "$variant"
         acquire_build_lock
-        bash "$ROOT/build.sh" nomad_flutter build package --variant "$variant"
+        bash "$ROOT/build.sh" nomad_flutter build package --variant "$variant" --sync-sdk
         ;;
     arupa)
         acquire_build_lock

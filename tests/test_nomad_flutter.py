@@ -482,7 +482,7 @@ with nomad_flutter.windows_build_lock(Path(sys.argv[1])):
             subprocess.run([shutil.which("bash"), "start.sh", "flutter", *options],
                            cwd=self.root, check=True, timeout=20)
             self.assertEqual((self.root / "called").read_text(),
-                             f"nomad_flutter build package --variant {variant}")
+                             f"nomad_flutter build package --variant {variant} --sync-sdk")
             self.assertFalse((self.root / "out/.build.lock").exists())
 
     def test_reject_incompatible_actions(self):
