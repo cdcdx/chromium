@@ -4,6 +4,8 @@ import io
 import json
 import os
 from pathlib import Path
+import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -42,15 +44,26 @@ class FlutterSdkSyncTest(unittest.TestCase):
         path.write_text(json.dumps(value), encoding="utf-8")
 
     @staticmethod
-    def archive(folder, corrupt=None):
+    def archive(folder, corrupt=None, omit=()):
         with zipfile.ZipFile(str(folder) + ".zip", "w") as archive:
             for path in folder.rglob("*"):
-                if path.is_file():
+                if path.is_file() and path.relative_to(folder).as_posix() not in omit:
                     data = b"changed" if path.name == corrupt else path.read_bytes()
                     archive.writestr(path.relative_to(folder.parent).as_posix(), data)
 
+    def append_unflagged(self, folder, raw_name, contents):
+        """Insert the same unflagged name bytes in the local and central headers."""
+        bundle = Path(str(folder) + ".zip")
+        prefix = folder.name.encode("ascii") + b"/"
+        placeholder = prefix + b"~" * len(raw_name)
+        with zipfile.ZipFile(bundle, "a") as archive:
+            archive.writestr(placeholder.decode("ascii"), contents)
+        before = bundle.read_bytes()
+        self.assertEqual(before.count(placeholder), 2)
+        bundle.write_bytes(before.replace(placeholder, prefix + raw_name))
+
     def delivery(self, number, target="win", arch="x64", *, contents=b"kernel", marker=None,
-                 identity=None, sandbox="a" * 64):
+                 identity=None, sandbox="a" * 64, documents=()):
         folder = self.dist / f"arupa-{target}-{arch}-{self.version}-static-{number}"
         kernel = folder / "kernel"
         kernel.mkdir(parents=True, exist_ok=True)
@@ -65,6 +78,10 @@ class FlutterSdkSyncTest(unittest.TestCase):
             (kernel / ".arupa-sandbox-build-id").write_text(sandbox)
         for name in binaries:
             (kernel / name).write_bytes(contents + name.encode())
+        for name in documents:
+            path = folder / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"manual")
         if target == "win":
             self.write(folder / "transfer-abi.json", {
                 "sha256": file_sha256(kernel / "arupa_kernel.dll"),
@@ -154,6 +171,86 @@ class FlutterSdkSyncTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "96.*ZIP"):
             self.sync()
         self.assertEqual(self.path.read_bytes(), original)
+
+    def test_sync_reads_standard_utf8_legacy_utf8_and_cp437_names(self):
+        for number, (name, wire_encoding) in enumerate((
+                ("docs/使用说明.md", None), ("docs/使用说明.md", "utf-8"),
+                ("docs/£.txt", "cp437")), start=100):
+            with self.subTest(name=name, wire_encoding=wire_encoding):
+                folder = self.delivery(number, "mac", "arm64", documents=[name])
+                if wire_encoding:
+                    self.archive(folder, omit={name})
+                    self.append_unflagged(folder, name.encode(wire_encoding), b"manual")
+                lock = self.sync("mac", "arm64")
+                original = self.path.read_bytes()
+                sdk.check_delivery(folder, lock, "mac", "arm64", self.version)
+                self.assertEqual(self.path.read_bytes(), original)
+
+    def test_rejected_legacy_members_leave_lock_untouched(self):
+        name = "docs/图.txt"
+        wire = name.encode("utf-8")
+        original = self.path.read_bytes()
+        for number, (case, documented, omit, raw, data, error) in enumerate((
+                ("invalid UTF-8", [], [], b"docs/\xff.txt", b"manual", "未登记"),
+                ("unknown", [], [], wire, b"manual", "未登记"),
+                ("duplicate", [name], [], wire, b"manual", "重复"),
+                ("ambiguous", [name, wire.decode("cp437")], [name], wire, b"manual", "歧义"),
+                ("wrong contents", [name], [name], wire, b"changed", "文件与清单不符")), start=100):
+            with self.subTest(case=case):
+                folder = self.delivery(number, "mac", "arm64", documents=documented)
+                self.archive(folder, omit=omit)
+                self.append_unflagged(folder, raw, data)
+                with self.assertRaisesRegex(ValueError, error):
+                    self.sync("mac", "arm64")
+                self.assertEqual(self.path.read_bytes(), original)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX SDK symlinks")
+    def test_mismatched_mac_kernel_alias_never_updates_lock(self):
+        folder = self.delivery(100, "mac", "arm64")
+        (folder / "macKernel").symlink_to("kernel", target_is_directory=True)
+        info = zipfile.ZipInfo(folder.name + "/macKernel")
+        info.create_system = 3
+        info.external_attr = (stat.S_IFLNK | 0o777) << 16
+        with zipfile.ZipFile(str(folder) + ".zip", "a") as bundle:
+            bundle.writestr(info, b"include")
+        original = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "软链接不匹配"):
+            self.sync("mac", "arm64")
+        self.assertEqual(self.path.read_bytes(), original)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX SDK packager")
+    def test_posix_archive_writes_utf8_members_and_preserves_link_mode(self):
+        name = "docs/使用说明.md"
+        folder = self.delivery(100, "mac", "arm64", documents=[name])
+        (folder / "macKernel").symlink_to("kernel", target_is_directory=True)
+        (folder / "空目录").mkdir()
+        binary = folder / "kernel/arupa_render"
+        binary.chmod(0o755)
+        packager = Path(__file__).resolve().parents[1] / "scripts/packaging/zip_arupa_desktop.py"
+        bundle = Path(str(folder) + ".zip")
+        for store_link in (True, False):
+            with self.subTest(store_link=store_link):
+                args = [sys.executable, str(packager), str(folder), str(bundle)]
+                if store_link:
+                    args.append("--store-symlinks")
+                subprocess.run(args, check=True, capture_output=True)
+                with zipfile.ZipFile(bundle) as archive:
+                    root = folder.name + "/"
+                    self.assertTrue(archive.getinfo(root).is_dir())
+                    self.assertTrue(archive.getinfo(root + "空目录/").is_dir())
+                    self.assertTrue(archive.getinfo(root + name).flag_bits & (1 << 11))
+                    self.assertEqual(archive.read(root + name), b"manual")
+                    mode = archive.getinfo(root + "kernel/arupa_render").external_attr >> 16
+                    self.assertEqual(stat.S_IMODE(mode), 0o755)
+                    if store_link:
+                        link = archive.getinfo(root + "macKernel")
+                        self.assertTrue(stat.S_ISLNK(link.external_attr >> 16))
+                        self.assertEqual(archive.read(link), b"kernel")
+                        self.assertNotIn(root + "macKernel/arupa_render", archive.namelist())
+                    else:
+                        self.assertEqual(archive.read(root + "macKernel/arupa_render"), binary.read_bytes())
+                if store_link:
+                    self.sync("mac", "arm64")
 
     def test_legacy_windows_pair_rolls_back_if_second_write_fails(self):
         tools = self.tools / "windows-package/tooling-lock.json"

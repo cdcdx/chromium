@@ -1,6 +1,7 @@
 """Offline regression checks for fetch/build orchestration and delivery failures."""
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import shutil
@@ -718,8 +719,47 @@ class WorkspaceTest(unittest.TestCase):
     @unittest.skipUnless(sys.platform == 'darwin', 'macOS package integration')
     def test_desktop_package_and_arch_mismatch_cleanup(self):
         out = self.package_fixture()
-        # Minimal valid Mach-O header: file(1) can identify the architecture.
-        (out / 'libarupa_kernel.dylib').write_bytes(struct.pack('<IiiIIIII', 0xfeedfacf, 0x100000c, 0, 6, 0, 0, 0, 0))
+        for relative in ('scripts/source_provenance.py', 'scripts/packaging/zip_arupa_desktop.py',
+                         'arupa_desktop/tools/verify_transfer_delivery.py',
+                         'arupa_desktop/public/arupa_kernel_capi.h'):
+            target = self.root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(REPO / relative, target)
+        unicode_doc = 'docs/内核说明.md'
+        (self.root / 'package/package_desktop' / unicode_doc).write_text('交付说明', encoding='utf-8')
+
+        # A real arm64 Mach-O with the exports inspected by the production ABI gate.
+        library = out / 'libarupa_kernel.dylib'
+        subprocess.run(['xcrun', '--sdk', 'macosx', 'clang', '-arch', 'arm64', '-dynamiclib',
+                        '-x', 'c', '-',
+                        '-o', str(library)], input='''
+void arupa_kernel_transfer_runtime(void) {}
+void arupa_kernel_set_ext_api_handler_ctx(void) {}
+void arupa_kernel_respond_ext_api(void) {}
+void arupa_free(void) {}
+''', text=True, check=True)
+
+        # Record the source and artifact inputs in this isolated fixture's Git tree.
+        (self.root / 'nomad_desktop').mkdir()
+        (self.src / 'third_party/devtools-frontend/src').mkdir(parents=True)
+        (self.root / '.gitignore').write_text('/output/\n/dist/\n')
+        subprocess.run(['git', 'init', '-q'], cwd=self.root, check=True)
+        subprocess.run(['git', 'add', '.'], cwd=self.root, check=True)
+        subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                        '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Fixture'],
+                       cwd=self.root, check=True)
+
+        def stamp_for(arch):
+            args = out / 'args.gn'
+            args.write_text(f'target_os = "mac"\ntarget_cpu = "{arch}"\n')
+            identity = {'project': 'arupa_desktop', 'os': 'mac', 'arch': arch,
+                        'version': VERSION, 'link': 'static'}
+            provenance = build.source_provenance
+            stamp = provenance.built_stamp(identity, provenance.capture(self.root, args),
+                                           provenance.build_artifacts(out, 'mac'))
+            (out / 'arupa-build.json').write_text(json.dumps(stamp))
+
+        stamp_for('arm64')
         command = ['bash', str(self.root / 'scripts/packaging/package-arupa_desktop.sh'),
                    '--os', 'mac', '--arch', 'arm64', '--ver', VERSION,
                    '--out', str(out), '--zip']
@@ -734,18 +774,26 @@ class WorkspaceTest(unittest.TestCase):
         self.assertTrue((delivery / 'kernel/plugin-runtime/runtime.js').is_file())
         self.assertFalse((delivery / 'kernel/mivpn-sdk').exists())
         self.assertFalse((delivery / 'plugin-runtime').exists())
-        for resource in (out / 'gen').rglob('*.pak'):
+        for resource in (out / 'gen/extensions').rglob('*.pak'):
             relative = resource.relative_to(out)
             self.assertEqual((delivery / 'kernel' / relative).read_bytes(), resource.read_bytes())
             self.assertIn('kernel/' + relative.as_posix(), (delivery / 'SHA256SUMS.txt').read_text())
+        self.assertFalse((delivery / 'kernel/gen/components/test resources/fixture.pak').exists())
         self.assertFalse((delivery / 'package_android').exists())
         self.assertIn('docs/readme.txt', (delivery / 'SHA256SUMS.txt').read_text())
         with zipfile.ZipFile(str(delivery) + '.zip') as archive:
             self.assertTrue(any(name.endswith('/docs/readme.txt') for name in archive.namelist()))
+            entry = archive.getinfo(f'{delivery.name}/{unicode_doc}')
+            self.assertTrue(entry.flag_bits & 0x800)
+            self.assertEqual(archive.read(entry), '交付说明'.encode())
+        # Valid x64 provenance lets the packager reach the independent binary architecture gate.
+        stamp_for('x64')
         command[command.index('arm64')] = 'x64'
         result = subprocess.run(command, capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
+        self.assertIn('内核库架构对不上', result.stderr)
         self.assertFalse((self.root / f'dist/arupa-mac-x64-{VERSION}-static-1').exists())
+        self.assertFalse((self.root / f'dist/arupa-mac-x64-{VERSION}-static-1.zip').exists())
         self.assertTrue(delivery.exists())
 
     def test_android_wrong_abi_removes_partial_delivery(self):

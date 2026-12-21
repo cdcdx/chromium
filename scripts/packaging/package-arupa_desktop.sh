@@ -38,7 +38,7 @@
 #       --no-package    不拷 package 目录
 #       --docs DIR      额外把该目录整份拷成 docs/
 #       --probe DIR     额外拷成 probe-plugin/
-#   -z, --zip           额外打 dist/arupa-{os}-{arch}-{ver}-static-{n}.zip（mac 用 zip -y 保软链）
+#   -z, --zip           额外打 dist/arupa-{os}-{arch}-{ver}-static-{n}.zip（mac 保留软链）
 #   -f, --force         目标 dist 目录已存在时先删再打
 #   -h, --help
 #
@@ -678,12 +678,9 @@ for cpu in "${ARCHS[@]}"; do
 
   if [[ "${DO_ZIP}" -eq 1 ]]; then
     zip_path="${DIST}.zip"
-    rm -f "${zip_path}"
-    zip_opts=(-q -r)
-    # mac 的 macKernel 是软链：-y 存成链接，否则 kernel/ 里的 dylib 会在包里再存一份。
-    if [[ "${OS}" == "mac" ]]; then zip_opts+=(-y); fi
-    ( cd "${DIST_DIR}" && zip "${zip_opts[@]}" "$(basename "${zip_path}")" "$(basename "${DIST}")" ) \
-      || err "打 zip 失败（需要 zip 命令）"
+    zip_args=("${DIST}" "${zip_path}")
+    if [[ "${OS}" == "mac" ]]; then zip_args+=(--store-symlinks); fi
+    python3 "${SCRIPT_DIR}/zip_arupa_desktop.py" "${zip_args[@]}" || err "打 zip 失败"
     log "zip: ${zip_path}"
   fi
 

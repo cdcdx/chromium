@@ -56,6 +56,22 @@ def latest_sdk(dist, target, arch, version):
     return sdk, f"{version}+{number}"
 
 
+def _manifest_name(name, flags, sums):
+    if flags & 0x800 or name.isascii():
+        return name
+    # Older macOS Info-ZIP archives store UTF-8 bytes without the UTF-8 bit.
+    # zipfile decoded those bytes as CP437. Only use an exact manifest match.
+    try:
+        utf8_name = name.encode("cp437").decode("utf-8")
+    except UnicodeError:
+        return name
+    if utf8_name not in sums:
+        return name
+    if name in sums and name != utf8_name:
+        raise ValueError(f"SDK ZIP 文件名编码有歧义: {name}")
+    return utf8_name
+
+
 def _verify_members(archive, sdk, manifest):
     # A new ZIP has no trusted digest yet. A matching copy of SHA256SUMS
     # alone does not show that the files in the archive match those on disk.
@@ -67,17 +83,17 @@ def _verify_members(archive, sdk, manifest):
             sums[name] = digest.lower()
     seen = set()
     for entry in archive.infolist():
-        name = entry.filename.removeprefix(prefix)
         if entry.is_dir():
             continue
-        if (name == entry.filename or name in seen or ".." in Path(name).parts
+        name = _manifest_name(entry.filename.removeprefix(prefix), entry.flag_bits, sums)
+        if (not entry.filename.startswith(prefix) or name in seen or ".." in Path(name).parts
                 or Path(name).anchor or "\\" in name):
             raise ValueError(f"SDK ZIP 路径异常或重复: {entry.filename}")
         seen.add(name)
         if name in ("MANIFEST.md", "SHA256SUMS.txt"):
             continue
         if stat.S_ISLNK(entry.external_attr >> 16):
-            # macOS archives use zip -y to preserve the macKernel alias.
+            # macOS archives preserve the macKernel alias as a symlink.
             link = sdk / name
             if (not link.is_symlink() or not link.resolve().is_relative_to(sdk)
                     or archive.read(entry) != os.fsencode(os.readlink(link))):
