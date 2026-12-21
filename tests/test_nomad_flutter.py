@@ -199,7 +199,7 @@ class FlutterBuildTest(unittest.TestCase):
 import sys
 from pathlib import Path
 import nomad_flutter
-with nomad_flutter.windows_build_lock(Path(sys.argv[1])):
+with nomad_flutter.build_lock(Path(sys.argv[1])):
     print('locked', flush=True)
     sys.stdin.readline()
 """
@@ -213,13 +213,23 @@ with nomad_flutter.windows_build_lock(Path(sys.argv[1])):
                     self.assertEqual(other.wait(timeout=10), 0)
                 with patch.object(flutter.time, "sleep", side_effect=release_other) as wait:
                     with self.assertRaisesRegex(ValueError, "failed build"):
-                        with flutter.windows_build_lock(self.root):
+                        with flutter.build_lock(self.root):
                             wait.assert_called_once()
                             raise ValueError("failed build")
-                    with flutter.windows_build_lock(self.root):
+                    with flutter.build_lock(self.root):
                         wait.assert_called_once()
             finally:
                 other.stdin.close()
+
+    @unittest.skipIf(os.name == "nt", "POSIX workspace lock")
+    def test_posix_builds_share_runner_lock(self):
+        import fcntl
+        lock = self.root / "out/nomad_flutter.lock"
+        with flutter.build_lock(self.root), lock.open("a+b") as other:
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with lock.open("a+b") as other:
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def preview(self, *args):
         out = io.StringIO()
@@ -235,6 +245,40 @@ with nomad_flutter.windows_build_lock(Path(sys.argv[1])):
         self.assertIn("win/x64 release SIT", self.preview("build", "--os", "win"))
         self.assertIn("mac/arm64 release SIT", self.preview("--os", "mac", "--variant", "release"))
         self.assertIn("arupa-win-x64-1.2.3.4-static-102", self.preview("--os", "win"))
+        for target in ("mac", "win"):
+            for mode in ("debug", "release"):
+                with self.subTest(target=target, mode=mode):
+                    result = self.preview("build", "package", "--os", target, "--variant", mode, "--env", "prod")
+                    self.assertIn(f"{mode} PROD SDK", result)
+                    self.assertIn(f"-{mode}-prod-<n>", result)
+
+    def test_production_keys_resolved_before_sdk_sync(self):
+        keys = self.project / "secrets/ie-dns-client.json"
+        keys.parent.mkdir()
+        keys.touch()
+        with patch.dict(os.environ):
+            os.environ.pop("NOMAD_IE_PROD_KEYS", None)
+            self.assertEqual(flutter.build_environment(self.project, "prod")["NOMAD_IE_PROD_KEYS"], str(keys.resolve()))
+            self.assertNotIn("NOMAD_IE_PROD_KEYS", flutter.build_environment(self.project, "test"))
+            original_cwd = Path.cwd()
+            try:
+                os.chdir(self.project)
+                os.environ["NOMAD_IE_PROD_KEYS"] = "tools/sdk-lock.json"
+                explicit = flutter.build_environment(self.project, "prod")
+            finally:
+                os.chdir(original_cwd)
+            self.assertEqual(explicit["NOMAD_IE_PROD_KEYS"], str((self.tools / "sdk-lock.json").resolve()))
+            os.environ["NOMAD_IE_PROD_KEYS"] = str(self.root / "missing-file")
+            with patch.object(build, "ROOT", self.root), patch.object(build.F, "HOST_OS", "mac"), \
+                    patch.object(build.platform, "machine", return_value="arm64"), \
+                    patch.object(build.F, "chromium_version", return_value=self.version), \
+                    patch.object(flutter, "latest_sdk", return_value=(self.sdk, self.delivery)), \
+                    patch.object(flutter, "sync_sdk") as sync, patch.object(flutter, "_build") as compile_app, \
+                    redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit):
+                build.main(["nomad_flutter", "build", "--env", "prod", "--sync-sdk"])
+            self.assertIn("NOMAD_IE_PROD_KEYS", error.getvalue())
+            sync.assert_not_called()
+            compile_app.assert_not_called()
 
     def test_cli_uses_each_platforms_unified_archive(self):
         mac = self.write_targets()
@@ -306,7 +350,8 @@ with nomad_flutter.windows_build_lock(Path(sys.argv[1])):
         with patch.object(build, "ROOT", self.root), patch.object(build.F, "HOST_OS", "win"), \
                 patch.object(build.platform, "machine", return_value="AMD64"), \
                 patch.object(build.F, "chromium_version", return_value=self.version), \
-                patch.object(flutter, "check_delivery"), patch.object(flutter, "build_windows", return_value=exe):
+                patch.object(flutter, "check_delivery"), patch.object(flutter, "build_windows", return_value=exe) as compile_app, \
+                patch.dict(os.environ, NOMAD_IE_PROD_KEYS=str(self.tools / "sdk-lock.json")):
             for number in (1, 2):
                 self.assertEqual(build.main(["nomad_flutter", "build", "package", "--dist-dir", str(dist)]), 0)
                 final = dist / f"nomad-flutter-win-x64-1.2.3.4-release-{number}"
@@ -316,6 +361,11 @@ with nomad_flutter.windows_build_lock(Path(sys.argv[1])):
                 identity = json.loads((final / "build-manifest.json").read_text())["identity"]
                 self.assertEqual(identity["project"], "nomad_flutter")
                 self.assertEqual(identity["env"], "test")
+                self.assertNotIn("NOMAD_IE_PROD_KEYS", compile_app.call_args.args[2])
+            self.assertEqual(build.main(["nomad_flutter", "build", "package", "--env", "prod", "--dist-dir", str(dist)]), 0)
+            prod = dist / "nomad-flutter-win-x64-1.2.3.4-release-prod-1"
+            self.assertEqual(json.loads((prod / "build-manifest.json").read_text())["identity"]["env"], "prod")
+            self.assertEqual(compile_app.call_args.args[2]["NOMAD_IE_PROD_KEYS"], str((self.tools / "sdk-lock.json").resolve()))
         self.assertTrue(desktop.exists())
         self.assertEqual([p.name for p in release.iterdir() if p.is_file()], [exe.name])
 
@@ -477,18 +527,18 @@ with nomad_flutter.windows_build_lock(Path(sys.argv[1])):
         shutil.copyfile(Path(__file__).resolve().parents[1] / "start.sh", self.root / "start.sh")
         (self.root / "build.sh").write_text(
             'test -f out/.build.lock/pid || exit 42\nprintf "%s" "$*" > called\n')
-        for options, variant in (([], "debug" if sys.platform == "darwin" else "release"),
+        for options, variant in (([], "release"),
                                  (["debug"], "debug"), (["release"], "release")):
             subprocess.run([shutil.which("bash"), "start.sh", "flutter", *options],
                            cwd=self.root, check=True, timeout=20)
             self.assertEqual((self.root / "called").read_text(),
-                             f"nomad_flutter build package --variant {variant} --sync-sdk")
+                             f"nomad_flutter build package --variant {variant} --env prod --sync-sdk")
             self.assertFalse((self.root / "out/.build.lock").exists())
 
     def test_reject_incompatible_actions(self):
         for options in (("publish",), ("package",), ("build", "package", "--num", "0"),
                         ("build", "package", "--keep", "-1"), ("--os", "win", "--arch", "arm64"),
-                        ("--env", "prod"), ("--link", "dynamic"), ("--no-netdisk",)):
+                        ("--env", "staging"), ("--link", "dynamic"), ("--no-netdisk",)):
             with self.subTest(options=options), self.assertRaises(SystemExit):
                 self.preview("--os", "mac", *options)
 

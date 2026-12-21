@@ -223,8 +223,10 @@ VS/SDK 版本解析使用当前 Chromium 的 `build/vs_toolchain.py`，不在外
 | `build.sh` | `nomad_flutter` | mac / win（Git Bash） | arm64 / x64 |
 | `build.sh` | `nomad_flutter` | linux | x64 / arm64（需有对应架构的 SDK 交付） |
 
-在工作区根目录运行 `.\start.ps1 flutter`（Windows PowerShell）或 `bash start.sh flutter`（Bash）。
-macOS 默认为 Debug，Windows 和 Linux 默认为 Release，均使用 SIT 并包含网盘。
+在工作区根目录运行 `.\start.ps1 flutter [release|debug] [test|prod]`（Windows PowerShell）或 `bash start.sh flutter [release|debug] [test|prod]`（Bash）。
+两个入口均默认编译并打包 `release prod`。只写 `debug` 时使用生产 API。要使用测试 API（SIT），请显式指定 `release test` 或 `debug test`。各组合均包含网盘。
+生产构建优先从 `NOMAD_IE_PROD_KEYS` 指向的本机文件读取逐风浏览器配置。未设置时读取本机的 `nomad_flutter/secrets/ie-dns-client.json`。
+文件缺失或配置无效时构建失败。测试构建忽略此生产配置，即使当前终端已设置该变量。
 
 两个入口会自动同步内核。请将可信的静态 SDK 解压目录及同名 ZIP 一起放入 `dist/`。
 脚本匹配本机系统、CPU 和 `src/chrome/VERSION`，按 `arupa-<系统>-<架构>-<版本>-static-<序号>` 的数字序号选择最新交付。
@@ -234,14 +236,14 @@ macOS 默认为 Debug，Windows 和 Linux 默认为 Release，均使用 SIT 并�
 旧版 Windows 项目的归档信息保存在 `tools/windows-package/tooling-lock.json`。内容一致时跳过写入。
 
 同步会信任选中的本地交付，文件校验只能确认包内一致性。需要严格使用已有锁值时，直接运行
-`.\build.ps1 nomad_flutter build package` 或 `bash build.sh nomad_flutter build package`。
+`.\build.ps1 nomad_flutter build package --variant release --env prod` 或 `bash build.sh nomad_flutter build package --variant release --env prod`。
+直接使用 `build.ps1` 或 `build.sh` 时，省略环境沿用 SIT，省略配置则 macOS 使用 Debug，其他平台使用 Release。
 给这两个命令追加 `--sync-sdk --dry-run` 可以查看自动选择结果，不修改文件。仅追加 `--sync-sdk` 则执行同步并构建。
 
 Windows 构建会核对网盘 PC 分支的最新提交。新版本尚未检出时，脚本优先从 Pub 的 Git 镜像准备工作副本，镜像缺少该提交时从远端拉取。
 构建期间临时解析网盘依赖，结束后恢复原有 `pubspec.lock`。普通 PowerShell 缺少符号链接权限时，脚本会尝试用目录联接生成 Windows 插件链接。
-可用 `.\start.ps1 flutter debug` 或 `bash start.sh flutter release` 指定配置。
 两个启动脚本共用 `out/.build.lock`，编译成功后将完整应用打包到工作区根目录的
-`dist/nomad-flutter-<平台>-<架构>-<Chromium 版本>-<配置>-<序号>/`。同一平台、架构、版本和配置的序号独立递增，默认保留最近两份。
+`dist/nomad-flutter-<平台>-<架构>-<Chromium 版本>-<配置>[-prod]-<序号>/`。测试包沿用原目录名，生产包在序号前加 `-prod`。两种环境分别编号，各自默认保留最近两份。
 Windows 示例为 `dist/nomad-flutter-win-x64-154.0.8037.21-release-1/ZhufengBrowser.exe`，
 macOS 示例为 `dist/nomad-flutter-mac-arm64-154.0.8037.21-debug-1/ZhufengBrowser.app`。
 交付目录内附 `build-manifest.json` 和 `SHA256SUMS.txt`。移动 Windows 应用时请保留整个目录。

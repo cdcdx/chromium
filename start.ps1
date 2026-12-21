@@ -118,7 +118,7 @@ function Show-Usage {
 用法: .\start.ps1 [命令] [构建配置] [后端环境] [--zip]
 
   arupa                             编译 + 打包 arupa 内核
-  flutter [release|debug]           同步 dist 最新匹配的 SDK 锁，编译到 dist/nomad-flutter-*（默认 release，SIT，包含网盘）
+  flutter [release|debug] [test|prod]  编译 + 打包 flutter（默认 release + prod）
   nomad [release|debug] [test|prod] 编译 + 打包 nomad（默认 release + prod）
   panda [release|debug] [test|prod]  编译 + 打包 panda（默认 release + prod）
   publish                           推送 arupa 交付包
@@ -132,14 +132,11 @@ Nomad 和 Panda 默认生成交付目录。添加 --zip 会同时生成 ZIP。
 }
 
 # 浏览器参数先校验，确保 all 模式也在构建内核前发现输入错误。
-if ($Command -eq 'flutter' -and $Positionals.Count -gt 1) {
-    Stop-Usage '用法: .\start.ps1 flutter [release|debug]'
-}
 if ($Command -in 'flutter', 'nomad', 'panda', 'all') {
     if ($Variant -notin 'release', 'debug') {
         Stop-Usage "未知构建配置 $Variant（可选 release / debug）"
     }
-    if ($Command -ne 'flutter' -and $ApiEnv -notin 'test', 'prod') {
+    if ($ApiEnv -notin 'test', 'prod') {
         Stop-Usage "未知后端环境 $ApiEnv（可选 test / prod）"
     }
 }
@@ -149,7 +146,7 @@ if ($NeedsLock) { Enter-BuildLock }
 try {
     switch ($Command) {
         'flutter' {
-            Invoke-Step "nomad_flutter build + package ($Variant, SIT)" @('build', 'nomad_flutter', 'build', 'package', '--variant', $Variant, '--sync-sdk')
+            Invoke-Step "nomad_flutter build + package ($Variant, $ApiEnv)" @('build', 'nomad_flutter', 'build', 'package', '--variant', $Variant, '--env', $ApiEnv, '--sync-sdk')
         }
         'arupa' {
             Invoke-ArupaBuild

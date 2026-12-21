@@ -36,6 +36,35 @@ class PandaStartTest(unittest.TestCase):
                               env={**self.env, 'PANDA_TEST_EXIT': str(exit_code), 'TEST_BUILD_HOST': host},
                               capture_output=True, text=True)
 
+    def test_flutter_forwards_variant_and_api_environment(self):
+        (self.root / 'build.sh').write_text(
+            'test -f "$(dirname "$0")/out/.build.lock/pid" || exit 42\n'
+            'printf "%s\\n" "$*" > "$(dirname "$0")/steps"\n', encoding='utf-8')
+        steps = self.root / 'steps'
+        cases = [
+            ((), 'release', 'prod'), (('release',), 'release', 'prod'), (('debug',), 'debug', 'prod'),
+            (('DEBUG', 'TEST'), 'debug', 'test'), (('debug', 'prod'), 'debug', 'prod'),
+            (('release', 'test'), 'release', 'test'), (('RELEASE', 'PrOd'), 'release', 'prod'),
+        ]
+        for host in ('Darwin', 'MINGW64_NT-10.0', 'Linux'):
+            for args, variant, env in cases:
+                with self.subTest(host=host, args=args):
+                    steps.unlink(missing_ok=True)
+                    result = self.start(*args, product='flutter', host=host)
+                    self.assertEqual(0, result.returncode, result.stderr)
+                    self.assertEqual(steps.read_text().splitlines(), [
+                        f'nomad_flutter build package --variant {variant} --env {env} --sync-sdk',
+                    ])
+                    self.assertFalse((self.root / 'out/.build.lock').exists())
+
+    def test_flutter_rejects_invalid_arguments_before_building(self):
+        for args in (('prod',), ('profile',), ('debug', 'preview'), ('release', 'prod', 'extra'),
+                     ('debug', '--zip'), ('--dmg',)):
+            with self.subTest(args=args):
+                result = self.start(*args, product='flutter')
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertFalse((self.root / 'out').exists())
+
     def test_default_starts_the_production_packager_and_cleans_lock(self):
         result = self.start()
         self.assertEqual(result.returncode, 0, result.stderr)

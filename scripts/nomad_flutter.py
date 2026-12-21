@@ -54,18 +54,17 @@ def paths(env, *folders):
 
 
 @contextmanager
-def windows_build_lock(root):
-    # Direct build.sh / build.py calls skip the start scripts' lock. Both
-    # Windows builds temporarily replace the same Dart package_config.json.
-    if os.name != "nt":
-        yield
-        return
-    import msvcrt
-
-    lock = root / "out/nomad_flutter.windows.lock"
+def build_lock(root):
+    # Direct builds share the same Flutter runner and packaging input across environments.
+    lock = root / "out" / ("nomad_flutter.windows.lock" if os.name == "nt" else "nomad_flutter.lock")
     lock.parent.mkdir(exist_ok=True)
-    # Closing the handle releases the byte lock even on build failure or exit.
     with lock.open("a+b") as stream:
+        if os.name != "nt":
+            import fcntl
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            yield
+            return
+        import msvcrt
         stream.seek(0)
         waiting = False
         while True:
@@ -358,6 +357,19 @@ def package(root, args, product, identity, delivery):
         return nomad.package(args, payload, identity) / product.name
 
 
+def build_environment(project, backend):
+    env = os.environ.copy()
+    configured = env.pop("NOMAD_IE_PROD_KEYS", None)
+    if backend == "prod":
+        keys = Path(configured).expanduser() if configured else project / "secrets/ie-dns-client.json"
+        if not keys.is_file():
+            raise ValueError("生产构建需要有效的 NOMAD_IE_PROD_KEYS 文件路径，"
+                             "或在 nomad_flutter/secrets/ie-dns-client.json 放置生产配置")
+        # The child may compile in a temporary checkout with a different working directory.
+        env["NOMAD_IE_PROD_KEYS"] = str(keys.resolve())
+    return env
+
+
 def run(root, args, parser, host_cpu):
     target = args.os or fetch.HOST_OS
     supported = BUILDER_ARCHES.get(target, ())
@@ -370,8 +382,9 @@ def run(root, args, parser, host_cpu):
         parser.error("nomad_flutter 仅支持静态 SDK 的 build 或 build package 动作")
     if (args.num is not None and args.num < 1) or args.keep < 0:
         parser.error("--num 必须大于 0，--keep 不能为负数")
-    if args.env not in (None, "test") or args.no_netdisk:
-        parser.error("nomad_flutter 使用默认 SIT 环境并包含网盘")
+    if args.no_netdisk:
+        parser.error("nomad_flutter 构建必须包含网盘")
+    backend = args.env or "test"
     project = root / "nomad_flutter"
     version = fetch.chromium_version()
     if args.ver and args.ver != version:
@@ -379,27 +392,29 @@ def run(root, args, parser, host_cpu):
     if not args.dry_run and (target, arch) != (fetch.HOST_OS, host_cpu):
         parser.error(f"nomad_flutter {target}/{arch} 需要对应系统和架构的宿主，当前为 {fetch.HOST_OS}/{host_cpu}")
     identity = {"project": "nomad_flutter", "os": target, "arch": arch,
-                "version": version, "variant": args.variant, "env": "test"}
+                "version": version, "variant": args.variant, "env": backend}
     try:
-        with nullcontext() if args.dry_run else windows_build_lock(root):
+        with nullcontext() if args.dry_run else build_lock(root):
             if args.sync_sdk:
                 sdk, delivery = latest_sdk(args.dist_dir, target, arch, version)
             else:
                 lock = select_sdk_lock(project, target, arch, version)
                 delivery = lock["deliveryId"]
                 sdk = (args.delivery or args.dist_dir / Path(lock["archive"]["name"]).stem).resolve()
-            print(f"[INFO] nomad_flutter {target}/{arch} {args.variant} SIT SDK {sdk}", flush=True)
+            label = "PROD" if backend == "prod" else "SIT"
+            print(f"[INFO] nomad_flutter {target}/{arch} {args.variant} {label} SDK {sdk}", flush=True)
             if args.dry_run:
                 if args.sync_sdk:
                     print(f"[INFO] 将校验并同步 {target}-{arch} SDK 锁至 {delivery}")
                 if "package" in args.actions:
                     print(f"[INFO] {args.dist_dir / nomad.delivery_base(identity)}-{args.num or '<n>'}")
                 return 0
+            env = build_environment(project, backend)
             if args.sync_sdk:
                 sync_sdk(project, sdk, target, arch, version, delivery)
             else:
                 check_delivery(sdk, lock, target, arch, version)
-            product = _build(root, args, identity, sdk, delivery)
+            product = _build(root, args, identity, sdk, delivery, env)
     except subprocess.CalledProcessError as exc:
         return exc.returncode or 1
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as exc:
@@ -408,10 +423,10 @@ def run(root, args, parser, host_cpu):
     return 0
 
 
-def _build(root, args, identity, sdk, delivery):
+def _build(root, args, identity, sdk, delivery, env):
     project = root / "nomad_flutter"
     target, arch = identity["os"], identity["arch"]
-    env = dict(os.environ, ARUPA_SDK_ROOT=str(sdk), ARUPA_TARGET_ARCH=arch, PYTHONUTF8="1")
+    env.update(ARUPA_SDK_ROOT=str(sdk), ARUPA_TARGET_ARCH=arch, PYTHONUTF8="1")
     env.setdefault("FLUTTER_ROOT", str(project / ".tooling/flutter-sdk"))
     paths(env, Path(env["FLUTTER_ROOT"]) / "bin")
     with drive_environment(project, env) as drive:

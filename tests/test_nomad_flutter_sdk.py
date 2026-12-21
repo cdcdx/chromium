@@ -338,9 +338,10 @@ class FlutterSdkSyncTest(unittest.TestCase):
             self.assertEqual(self.path.read_bytes(), original)
             compile_app.assert_not_called()
 
-            def check_build(root, args, identity, path, delivery):
+            def check_build(root, args, identity, path, delivery, env):
                 self.assertEqual(path, selected.resolve())
                 self.assertEqual(delivery, "1.2.3.4+108")
+                self.assertNotIn("NOMAD_IE_PROD_KEYS", env)
                 lock = sdk.select_sdk_lock(self.project, "win", "x64", self.version)
                 self.assertEqual(lock["deliveryId"], delivery)
                 return "ok"

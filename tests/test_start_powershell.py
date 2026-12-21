@@ -39,15 +39,20 @@ exit 0
                 self.assertFalse(lock.exists())
             return result, calls
 
-    def test_flutter_builds_and_packages_the_requested_variant(self):
-        for options, variant in (((), 'release'), (('release',), 'release'), (('DeBuG',), 'debug')):
+    def test_flutter_builds_and_packages_the_requested_variant_and_environment(self):
+        cases = [
+            ((), 'release', 'prod'), (('release',), 'release', 'prod'), (('DeBuG',), 'debug', 'prod'),
+            (('debug', 'test'), 'debug', 'test'), (('debug', 'prod'), 'debug', 'prod'),
+            (('release', 'test'), 'release', 'test'), (('release', 'PrOd'), 'release', 'prod'),
+        ]
+        for options, variant, environment in cases:
             with self.subTest(options=options):
                 result, calls = self.run_start('FlUtTeR', *options)
                 self.assertEqual(0, result.returncode, result.stderr)
-                self.assertEqual([f'build nomad_flutter build package --variant {variant} --sync-sdk'], calls)
+                self.assertEqual([f'build nomad_flutter build package --variant {variant} --env {environment} --sync-sdk'], calls)
 
-    def test_flutter_rejects_environments_packaging_and_unknown_variants(self):
-        for options in (('prod',), ('profile',), ('debug', 'test'), ('release', 'prod'), ('--zip',), ('--dmg',)):
+    def test_flutter_rejects_unknown_variants_environments_extra_arguments_and_packaging(self):
+        for options in (('prod',), ('profile',), ('debug', 'preview'), ('release', 'prod', 'extra'), ('--zip',), ('--dmg',)):
             with self.subTest(options=options):
                 result, calls = self.run_start('flutter', *options)
                 self.assertEqual(1, result.returncode)
@@ -60,7 +65,7 @@ exit 0
         self.assertEqual([], calls)
         result, calls = self.run_start('flutter', lock_owner=2147483647, fail_build=True)
         self.assertEqual(23, result.returncode, result.stderr)
-        self.assertEqual(['build nomad_flutter build package --variant release --sync-sdk'], calls)
+        self.assertEqual(['build nomad_flutter build package --variant release --env prod --sync-sdk'], calls)
 
     def test_browsers_default_to_production_directory(self):
         for product in ('nomad', 'panda'):

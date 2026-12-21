@@ -108,11 +108,11 @@ usage() {
 用法: ./start.sh [命令] [构建配置] [后端环境] [--dmg|--zip]
 
   arupa                            编译 + 打包 arupa 内核
-  flutter [release|debug]          同步 dist 最新匹配的 SDK 锁，编译到 dist/nomad-flutter-*（macOS 默认 debug，其余 release，SIT）
+  flutter [release|debug] [test|prod]  编译 + 打包 flutter（默认 release + prod）
   nomad [release|debug] [test|prod] 编译 + 打包 Nomad（默认 release + prod）
-  panda [release|debug] [test|prod] 编译 + 打包 Panda（默认 release + prod，macOS 仅 release）
+  panda [release|debug] [test|prod] 编译 + 打包 Panda（默认 release + prod）
+  all [release|debug] [test|prod]   编译 Arupa、Nomad 和 Panda（默认 prod）
   publish                          推送 arupa 交付包
-  all [release|debug] [test|prod]   编译 Arupa、Nomad 和 Panda（默认 prod，Panda 使用 release）
   help                             显示本帮助
 
 后端环境 prod 生成生产包（产物目录带 -prod）。
@@ -170,16 +170,16 @@ parse_browser_args() {
 cmd="$(lower "${1:-all}")"
 case "$cmd" in
     flutter)
-        if [[ $# -gt 2 ]]; then
-            printf '[ERROR] 用法: bash start.sh flutter [release|debug]\n' >&2
+        if [[ $# -gt 3 ]]; then
+            printf '[ERROR] 用法: bash start.sh flutter [release|debug] [test|prod]\n' >&2
             exit 1
         fi
-        default_variant=release
-        if [[ "$(uname -s)" == Darwin ]]; then default_variant=debug; fi
-        variant="$(lower "${2:-$default_variant}")"
+        variant="$(lower "${2:-release}")"
+        env_name="$(lower "${3:-prod}")"
         check_variant "$variant"
+        check_env "$env_name"
         acquire_build_lock
-        bash "$ROOT/build.sh" nomad_flutter build package --variant "$variant" --sync-sdk
+        bash "$ROOT/build.sh" nomad_flutter build package --variant "$variant" --env "$env_name" --sync-sdk
         ;;
     arupa)
         acquire_build_lock
