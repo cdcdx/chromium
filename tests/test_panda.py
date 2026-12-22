@@ -70,6 +70,37 @@ class PandaDeliveryTest(unittest.TestCase):
             self.assertTrue(legacy.is_dir())
             self.assertFalse(list(dist.glob('.panda-package-*')))
 
+    def test_macos_deliveries_keep_only_the_latest_two_per_identity(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            dist = root / 'dist'
+            prefix = 'panda-mac-arm64-154.0.8037.21-release-prod'
+            older = [dist / f'{prefix}-{n}' for n in range(1, 5)]
+            for path in older:
+                path.mkdir(parents=True)
+            unrelated = dist / 'panda-mac-arm64-154.0.8037.21-release-1'
+            unrelated.mkdir(parents=True)
+
+            def package_native(command, _cwd):
+                (Path(command[-1]) / 'panda').mkdir()
+
+            with patch('package_panda_macos.F.run', side_effect=package_native):
+                created = package_delivery(['package.py', 'Production', '--app'], root, None,
+                                           dist, 'arm64', '154.0.8037.21', environment='prod')
+                kept = package_delivery(['package.py', 'Production', '--app'], root, None,
+                                        dist, 'arm64', '154.0.8037.21', environment='prod', keep=0)
+
+            self.assertEqual(created, dist / (prefix + '-5'))
+            self.assertFalse((dist / (prefix + '-1')).exists())
+            self.assertFalse((dist / (prefix + '-2')).exists())
+            self.assertFalse((dist / (prefix + '-3')).exists())
+            self.assertTrue((dist / (prefix + '-4')).is_dir())
+            self.assertEqual(kept, dist / (prefix + '-6'))
+            # keep=0 保留全部历史，且不同身份（release 与 release-prod）互不影响。
+            self.assertTrue((dist / (prefix + '-4')).is_dir())
+            self.assertTrue((dist / (prefix + '-5')).is_dir())
+            self.assertTrue(unrelated.is_dir())
+
     def test_delivery_keeps_directory_and_only_archives_on_request(self):
         for target_os, entry in [('linux', 'PandaBrowser'), ('win', 'PandaBrowser.exe')]:
             with self.subTest(target_os=target_os), tempfile.TemporaryDirectory() as temp:

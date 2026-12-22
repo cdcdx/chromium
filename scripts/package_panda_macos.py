@@ -11,7 +11,7 @@ import tempfile
 from types import SimpleNamespace
 
 from apple_tools import prepare_mac_toolchain
-from deliveries import newest_number
+from deliveries import newest_number, prune
 import fetch as F
 from macos_dmg import prepare_dmg_tools
 import netdisk
@@ -65,7 +65,7 @@ def verify_panda_sdk(browser, packager, arch):
     return version
 
 
-def package_delivery(packager, browser, module, destination, arch, version, *, environment):
+def package_delivery(packager, browser, module, destination, arch, version, *, environment, keep=2):
     identity = dict(os='mac', arch=arch, version=version, variant='release', env=environment)
     prefix = delivery_base(identity) + '-'
     destination.mkdir(parents=True, exist_ok=True)
@@ -78,6 +78,8 @@ def package_delivery(packager, browser, module, destination, arch, version, *, e
         output = destination / f'{prefix}{sequence}'
         (Path(staging) / 'panda').rename(output)
     F.log(f'浏览器交付包: {output}')
+    # 与 nomad 打包一致：同身份只保留最近 keep 份（含本次），0 表示保留全部，只按本前缀匹配。
+    prune(destination, prefix, keep, sequence)
     return output
 
 
@@ -85,6 +87,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--env', choices=('test', 'prod'), default='prod', help='目标后端环境，默认为 prod')
     parser.add_argument('--dmg', action='store_true', help='交付 DMG，默认交付签名的 .app')
+    parser.add_argument('--keep', type=int, default=2,
+                        help='同身份交付保留的份数，默认 2（含本次），0 = 保留全部')
     options = parser.parse_args()
     arch = {'arm64': 'arm64', 'x86_64': 'x64'}.get(platform.machine())
     if sys.platform != 'darwin' or not arch:
@@ -118,12 +122,15 @@ def main():
         F.run(npm_install_command(npm, web), web, retry=True)
 
     F.action('build + package', f'Panda macOS/{arch} Release {api_environment}')
+    keep = max(0, options.keep)
     if options.env == 'prod':
         with tempfile.TemporaryDirectory(prefix='panda-package-', dir=ROOT / 'out') as temporary:
             module = netdisk.prepare(ROOT, args, 'mac', arch, Path(temporary), 'panda_desktop')
-            package_delivery(packager, browser, module, ROOT / 'dist', arch, version, environment=options.env)
+            package_delivery(packager, browser, module, ROOT / 'dist', arch, version,
+                             environment=options.env, keep=keep)
     else:
-        package_delivery(packager, browser, None, ROOT / 'dist', arch, version, environment=options.env)
+        package_delivery(packager, browser, None, ROOT / 'dist', arch, version,
+                         environment=options.env, keep=keep)
 
 
 if __name__ == '__main__':
