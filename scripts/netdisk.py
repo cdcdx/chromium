@@ -73,6 +73,9 @@ def child_environment(source, scratch, identity, browser='nomad_desktop'):
     env.pop('ELECTRON_RUN_AS_NODE', None)
     env['HUSKY'] = '0'
     env['GIT_CEILING_DIRECTORIES'] = str(scratch)
+    # Electron 33 内置的 Node 20 只支持到 Node-API 9；宿主 Node 22 默认会把
+    # sqlite3 编成 Node-API 10，打包后的运行时加载会直接段错误。
+    env['npm_config_napi_build_version'] = '6'
     product = 'panda-cloud-desktop' if browser == 'panda_desktop' else 'photon-desktop'
     env['VITE_SENTRY_RELEASE'] = f"{product}@{identity['version']}+{identity['commit'][:12]}-embedded-{identity['environment']}-{identity['sourceSha256'][:12]}"
     if (source / '.npmrc').is_file() and browser != 'panda_desktop':
@@ -206,6 +209,12 @@ def reusable_mac_dependencies(source, arch):
             return False
         info = subprocess.run(['lipo', '-archs', str(binary)], capture_output=True, text=True)
         if info.returncode or expected not in info.stdout.split():
+            return False
+    gyp = modules / 'sqlite3/build/config.gypi'
+    if gyp.is_file():
+        match = re.search(r'"napi_build_version":\s*"(\d+)"',
+                          gyp.read_text(encoding='utf-8', errors='replace'))
+        if match and int(match.group(1)) > 9:
             return False
     return True
 
