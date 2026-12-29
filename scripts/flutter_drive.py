@@ -15,9 +15,14 @@ import nomad
 
 
 # Workspace names and remote repository names are different for both products.
+# Panda 的网盘仓库切换还没合入 feat/sit，切换前后的来源都要能编译；同一产品的
+# 不同分支仍按产品隔离，避免熊猫读到 Nomad 的网盘分支。
 DRIVE_SOURCES = {
-    "nomad_flutter": ("photon-flutter-nomad", "photon/photon-flutter.git", "feature/ember-brower-pc"),
-    "panda_flutter": ("photon-flutter-panda", "photon/panda-cloud-flutter.git", "embed-browser-pc"),
+    "nomad_flutter": ("photon-flutter-nomad",
+                      {("photon/photon-flutter.git", "feature/ember-brower-pc")}),
+    "panda_flutter": ("photon-flutter-panda",
+                      {("photon/panda-cloud-flutter.git", "embed-browser-pc"),
+                       ("photon/photon-flutter.git", "xm/embed-brower-pc")}),
 }
 
 
@@ -35,6 +40,22 @@ def _drive_module(project):
     return module
 
 
+def ssh_sibling(project, folder, ssh):
+    """按 origin 找可复用 SSH 连接的同级网盘目录。
+
+    网盘仓库切换期间，本产品的同级目录可能放着另一仓库，因此不能只看目录名。
+    """
+    candidates = [project.parent / folder, *sorted(project.parent.glob("photon-*"))]
+    for repo in dict.fromkeys(candidates):
+        if not (repo / ".git").exists():
+            continue
+        remote = subprocess.run(["git", "-C", repo, "remote", "get-url", "origin"],
+                                capture_output=True, text=True)
+        if remote.returncode == 0 and remote.stdout.strip() == ssh:
+            return repo
+    return None
+
+
 @contextmanager
 def drive_environment(project, env):
     if not (project / "tools/drive_sdk.py").is_file():
@@ -42,20 +63,17 @@ def drive_environment(project, env):
         return
     drive = _drive_module(project)
     url, branch = drive.source()
-    folder, repository, expected_branch = DRIVE_SOURCES[project.name]
+    folder, sources = DRIVE_SOURCES[project.name]
     parsed = urlsplit(url)
-    if parsed.path != "/" + repository or branch != expected_branch:
-        raise ValueError(f"{project.name} 的网盘来源应为 {repository} 分支 {expected_branch}")
+    repository = parsed.path.lstrip("/")
+    if (repository, branch) not in sources:
+        allowed = " 或 ".join(f"{name} 分支 {ref}" for name, ref in sorted(sources))
+        raise ValueError(f"{project.name} 的网盘来源应为 {allowed}")
 
     # Keep the canonical Pub URL. Only borrow the matching sibling's SSH transport.
-    repo = project.parent / folder
-    if parsed.scheme != "http" or not (repo / ".git").exists():
-        yield drive
-        return
-    remote = subprocess.run(["git", "-C", repo, "remote", "get-url", "origin"],
-                            capture_output=True, text=True)
     ssh = f"git@{parsed.hostname}:{repository}"
-    if remote.returncode or remote.stdout.strip() != ssh:
+    repo = ssh_sibling(project, folder, ssh)
+    if parsed.scheme != "http" or repo is None:
         yield drive
         return
     with tempfile.TemporaryDirectory() as directory:

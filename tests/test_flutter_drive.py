@@ -27,7 +27,7 @@ class FlutterDriveTest(unittest.TestCase):
     def make_project(self, name, url, branch):
         project = self.root / name
         tools = project / "tools"
-        tools.mkdir(parents=True)
+        tools.mkdir(parents=True, exist_ok=True)
         (tools / "drive_sdk.py").write_text(f"def source(): return {url!r}, {branch!r}\n")
         return project
 
@@ -49,9 +49,30 @@ class FlutterDriveTest(unittest.TestCase):
                 self.assertEqual(actual.strip(), ssh)
             self.assertEqual(env["XDG_CONFIG_HOME"], "original")
 
+    def test_panda_accepts_the_branch_feat_sit_still_declares(self):
+        # 网盘仓库切换还在独立分支上，feat/sit 暂时仍用 photon-flutter 的熊猫分支。
+        project = self.make_project("panda_flutter", NOMAD_URL, "xm/embed-brower-pc")
+        with flutter.drive_environment(project, {}) as drive:
+            self.assertEqual(drive.source(), (NOMAD_URL, "xm/embed-brower-pc"))
+
+    def test_borrows_the_sibling_that_actually_holds_the_repository(self):
+        # 网盘仓库切换期间，同名同级目录可能放在另一产品下，按 origin 匹配复用。
+        project = self.make_project("panda_flutter", NOMAD_URL, "xm/embed-brower-pc")
+        repo = self.root / "photon-flutter-nomad"
+        ssh = NOMAD_URL.replace("http://git.example/", "git@git.example:")
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        subprocess.run(["git", "-C", repo, "remote", "add", "origin", ssh], check=True)
+        env = dict(os.environ, XDG_CONFIG_HOME="original")
+        with flutter.drive_environment(project, env):
+            actual = subprocess.check_output(["git", "ls-remote", "--get-url", NOMAD_URL],
+                                             env=env, cwd=project, text=True)
+            self.assertEqual(actual.strip(), ssh)
+        self.assertEqual(env["XDG_CONFIG_HOME"], "original")
+
     def test_reject_a_mismatched_repository_or_branch(self):
         for name, url, branch in [
             ("panda_flutter", NOMAD_URL, "embed-browser-pc"),
+            ("panda_flutter", NOMAD_URL, "feature/ember-brower-pc"),
             ("nomad_flutter", NOMAD_URL, "embed-browser-pc"),
         ]:
             project = self.make_project(name, url, branch)
