@@ -14,12 +14,12 @@ import sys
 import tempfile
 import time
 import zipfile
-from urllib.parse import urlsplit
 
 import fetch
 import nomad
 import source_provenance as provenance
 from apple_tools import prepare_mac_toolchain
+from flutter_drive import drive_environment, ensure_drive_checkout
 from nomad_flutter_sdk import check_delivery, latest_sdk, read_json, replace_lock, select_sdk_lock, sync_sdk
 
 BUILDER_ARCHES = {"mac": ("arm64",), "win": ("x64",), "linux": ("x64", "arm64")}
@@ -81,39 +81,6 @@ def build_lock(root, name):
         yield
 
 
-@contextmanager
-def drive_environment(project, env):
-    # Use the sibling checkout's SSH transport only for the same server and
-    # repository. Do not change Git settings for other commands or users.
-    if not (project / "tools/drive_sdk.py").is_file():
-        yield
-        return
-    old_path = sys.path[:]
-    sys.path.insert(0, str(project / "tools"))
-    try:
-        import drive_sdk
-        url, _ = drive_sdk.source()
-    finally:
-        sys.path[:] = old_path
-    repo = project.parent / "photon-flutter"
-    if not (repo / ".git").exists():
-        yield drive_sdk
-        return
-    remote = subprocess.run(["git", "-C", repo, "remote", "get-url", "origin"],
-                            capture_output=True, text=True)
-    parsed = urlsplit(url)
-    ssh = f"git@{parsed.hostname}:{parsed.path.lstrip('/')}"
-    if remote.returncode or remote.stdout.strip() != ssh or parsed.scheme != "http":
-        yield drive_sdk
-        return
-    with tempfile.TemporaryDirectory() as folder:
-        config = Path(folder) / "git/config"
-        config.parent.mkdir()
-        subprocess.run(["git", "config", "--file", config, f"url.{ssh}.insteadOf", url], check=True)
-        env["XDG_CONFIG_HOME"] = folder
-        yield drive_sdk
-
-
 def pub_cache(env):
     return Path(env.get("PUB_CACHE") or Path(env["LOCALAPPDATA"]) / "Pub/Cache")
 
@@ -141,52 +108,6 @@ def create_plugin_junctions(project, cache):
         if not link.samefile(target):
             raise ValueError(f"Windows 插件目录与当前依赖不一致: {name}")
     return created
-
-
-def ensure_drive_checkout(cache, url, branch, commit, env):
-    """Materialize Pub's revision directory before it reads nested pubspecs."""
-    git = cache / "git"
-    # Pub also reads the bare mirror when a revision checkout already exists.
-    # Refresh only this branch and verify the requested object before Pub runs.
-    mirror = git / "cache" / ("photon-flutter-" + hashlib.sha1(url.encode()).hexdigest())
-    local = mirror.is_dir()
-    if local:
-        def in_mirror(*args):
-            return subprocess.run(["git", "--git-dir", mirror, *args],
-                                  capture_output=True, env=env).returncode == 0
-
-        probe = ("cat-file", "-e", commit + "^{commit}")
-        if not in_mirror(*probe):
-            print(f"[INFO] 更新网盘 Git 镜像 {branch} @ {commit[:12]}", flush=True)
-            ref = "refs/heads/" + branch
-            if not in_mirror("fetch", "--no-tags", "--", url, f"{ref}:{ref}") or not in_mirror(*probe):
-                raise ValueError(f"网盘 Git 镜像缺少提交 {commit[:12]}，请检查分支、网络和 Git 权限")
-    checkout = git / f"photon-flutter-{commit}"
-    if (checkout / ".git").is_dir():
-        return
-    if checkout.exists():
-        raise ValueError(f"网盘缓存目录不完整，已保留现场: {checkout}")
-    print(f"[INFO] 准备网盘提交 {commit[:12]}（{'本地 Git 镜像' if local else '远端分支'}）", flush=True)
-    git.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=git, prefix=".drive-") as work:
-        stage = Path(work) / "checkout"
-        source = mirror if local else url
-        options = [] if local else ["--single-branch", "--branch", branch, "--depth=1"]
-        commands = [
-            ["clone", "--no-checkout", "-c", "core.longpaths=true", *options, "--", source, stage],
-            ["-C", stage, "checkout", "--detach", commit],
-            ["-C", stage, "diff", "--quiet", "HEAD", "--"],
-        ]
-        for command in commands:
-            if subprocess.run(["git", *command], env=env, capture_output=True).returncode:
-                raise ValueError(f"无法准备网盘 {branch} @ {commit[:12]}，请检查 Git 权限、网络和磁盘空间")
-        head = subprocess.check_output(["git", "-C", stage, "rev-parse", "HEAD"], env=env, text=True)
-        if head.strip() != commit:
-            raise ValueError("网盘检出版本与远端提交不符")
-        (stage / ".git/pub-packages").write_text(".", encoding="utf-8")
-        # A partial checkout must never be visible to another Pub process.
-        stage.rename(checkout)
-        nomad.inherit_published_permissions(checkout)
 
 
 @contextmanager

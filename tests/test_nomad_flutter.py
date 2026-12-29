@@ -1,6 +1,5 @@
 """Offline tests for the Flutter entry point and sealed SDK selection."""
 from contextlib import redirect_stderr, redirect_stdout
-import hashlib
 import io
 import json
 import os
@@ -9,7 +8,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -28,6 +26,16 @@ class FlutterBuildTest(unittest.TestCase):
         self.project = self.root / "nomad_flutter"
         self.tools = self.project / "tools"
         (self.tools / "windows-package").mkdir(parents=True)
+        # 产品名跟随工程配置，测试工作区需要提供两份产品名声明。
+        configs = self.project / "apps/browser/macos/Runner/Configs"
+        configs.mkdir(parents=True)
+        (configs / "AppInfo.xcconfig").write_text("PRODUCT_NAME = ZhufengBrowser\n")
+        windows = self.project / "apps/browser/windows"
+        windows.mkdir(parents=True)
+        (windows / "CMakeLists.txt").write_text('set(BINARY_NAME "ZhufengBrowser")\n')
+        flutter_root = self.project / ".tooling/flutter-sdk/bin/flutter"
+        flutter_root.parent.mkdir(parents=True)
+        flutter_root.touch()
         self.version = "1.2.3.4"
         self.delivery = self.version + "+102"
         self.lock = {"deliveryId": self.delivery, "abi": "1.70"}
@@ -225,7 +233,7 @@ with nomad_flutter.build_lock(Path(sys.argv[1])):
     def test_posix_builds_share_runner_lock(self):
         import fcntl
         lock = self.root / "out/nomad_flutter.lock"
-        with flutter.build_lock(self.root), lock.open("a+b") as other:
+        with flutter.build_lock(self.root, "nomad_flutter"), lock.open("a+b") as other:
             with self.assertRaises(BlockingIOError):
                 fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with lock.open("a+b") as other:
@@ -399,63 +407,6 @@ with nomad_flutter.build_lock(Path(sys.argv[1])):
             self.assertEqual(build.main(["nomad_flutter", "build", "package"]), 23)
             package.assert_not_called()
 
-    def test_online_drive_head_uses_cached_checkout_and_restores_original_lock(self):
-        old, new = "a" * 40, "b" * 40
-        app = self.project / "apps/browser"
-        app.mkdir(parents=True)
-        (app / "pubspec.yaml").write_text("name: browser")
-        lock = app / "pubspec.lock"
-        def snapshot(commit):
-            return f"  drive:\n    resolved-ref: {commit}\n  unrelated:\n    resolved-ref: {old}\n"
-        lock.write_text(snapshot(old))
-        cache = self.root / "cache"
-        (cache / "git" / ("photon-flutter-" + new) / ".git").mkdir(parents=True)
-        env = {"PUB_CACHE": str(cache), "FLUTTER_ROOT": str(self.root), "NOMAD_PUB_OFFLINE": "1"}
-        drive = SimpleNamespace(APP=app, PACKAGE="drive", source=lambda: ("mock", "pc"),
-                                _drive_packages=lambda data: {"drive": data.decode().splitlines()[1].split()[-1]})
-        remote = subprocess.CompletedProcess([], 0, stdout=new + "\trefs/heads/pc\n")
-        with patch.object(flutter.subprocess, "run", return_value=remote), patch.object(flutter, "checked") as run:
-            with self.assertRaisesRegex(ValueError, "build failed"):
-                with flutter.cached_windows_drive(drive, env):
-                    self.assertEqual(lock.read_text(), snapshot(new))
-                    self.assertEqual(run.call_args.args[0][1:], ["pub", "get", "--offline"])
-                    raise ValueError("build failed")
-            self.assertEqual(lock.read_text(), snapshot(old))
-            with flutter.cached_windows_drive(drive, env):
-                # Another workspace command has already restored the exact original.
-                lock.write_text(snapshot(old))
-            self.assertEqual(lock.read_text(), snapshot(old))
-            with self.assertRaisesRegex(ValueError, "pubspec.lock"):
-                with flutter.cached_windows_drive(drive, env):
-                    lock.write_text("concurrent edit")
-            self.assertEqual(lock.read_text(), "concurrent edit")
-
-    def test_new_drive_commit_is_checked_out_before_pub_resolution(self):
-        app = self.project / "apps/browser"
-        app.mkdir(parents=True)
-        (app / "pubspec.yaml").write_text("name: browser")
-        old, new = "1" * 40, "2" * 40
-        lock = app / "pubspec.lock"
-        lock.write_text(f"  drive:\n    resolved-ref: {old}\n")
-        cache = self.root / "empty cache"
-        env = {"PUB_CACHE": str(cache), "FLUTTER_ROOT": str(self.root)}
-        drive = SimpleNamespace(APP=app, PACKAGE="drive", source=lambda: ("mock", "pc"),
-                                _drive_packages=lambda data: {"drive": data.decode().split()[-1]})
-        remote = subprocess.CompletedProcess([], 0, stdout=new + "\trefs/heads/pc\n")
-        with patch.object(flutter.subprocess, "run", return_value=remote), \
-                patch.object(flutter, "ensure_drive_checkout") as checkout, patch.object(flutter, "checked") as run:
-            with flutter.cached_windows_drive(drive, env):
-                checkout.assert_called_once_with(cache, "mock", "pc", new, env)
-                self.assertIn(new, lock.read_text())
-                self.assertIn("get", run.call_args.args[0])
-                self.assertEqual(env["NOMAD_PUB_OFFLINE"], "1")
-            self.assertIn(old, lock.read_text())
-            checkout.side_effect = ValueError("checkout failed")
-            with self.assertRaisesRegex(ValueError, "checkout failed"):
-                with flutter.cached_windows_drive(drive, env):
-                    self.fail("should not enter pub upgrade")
-            self.assertIn(old, lock.read_text())
-
     @unittest.skipUnless(os.name == "nt", "Windows directory junctions")
     def test_windows_plugin_junctions_only_link_known_packages(self):
         app = self.project / "apps/browser"
@@ -491,37 +442,6 @@ with nomad_flutter.build_lock(Path(sys.argv[1])):
             self.assertEqual(retry.call_count, 1)
             self.assertEqual(repair.call_count, 1)
 
-    def test_failed_git_clone_does_not_leave_a_partial_checkout(self):
-        cache = self.root / "empty cache"
-        with patch.object(flutter.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)) as run:
-            with self.assertRaisesRegex(ValueError, "无法准备网盘"):
-                flutter.ensure_drive_checkout(cache, "mock", "pc", "1" * 40, {})
-        command = run.call_args.args[0]
-        self.assertEqual(command[:2], ["git", "clone"])
-        self.assertEqual(command[command.index("--branch") + 1], "pc")
-        self.assertEqual(list((cache / "git").iterdir()), [])
-
-    def test_cached_checkout_does_not_hide_a_stale_pub_mirror(self):
-        cache = self.root / "pub"
-        url, commit = "mock", "1" * 40
-        mirror = cache / "git/cache" / ("photon-flutter-" + hashlib.sha1(url.encode()).hexdigest())
-        mirror.mkdir(parents=True)
-        (cache / "git" / ("photon-flutter-" + commit) / ".git").mkdir(parents=True)
-        ok = subprocess.CompletedProcess([], 0)
-        missing = subprocess.CompletedProcess([], 1)
-        with patch.object(flutter.subprocess, "run", side_effect=[missing, ok, ok]) as git:
-            flutter.ensure_drive_checkout(cache, url, "pc", commit, {})
-            calls = [call.args[0] for call in git.call_args_list]
-            self.assertEqual([cmd[3] for cmd in calls], ["cat-file", "fetch", "cat-file"])
-            self.assertTrue(all(cmd[2] == mirror for cmd in calls))
-            self.assertIn("refs/heads/pc:refs/heads/pc", calls[1])
-        with patch.object(flutter.subprocess, "run", side_effect=[missing, ok, missing]):
-            with self.assertRaisesRegex(ValueError, "Git 镜像"):
-                flutter.ensure_drive_checkout(cache, url, "pc", commit, {})
-        with patch.object(flutter.subprocess, "run", return_value=ok) as git:
-            flutter.ensure_drive_checkout(cache, url, "pc", commit, {})
-            self.assertEqual(git.call_count, 1)
-
     @unittest.skipUnless(shutil.which("bash"), "Bash is required")
     def test_bash_start_builds_and_packages(self):
         shutil.copyfile(Path(__file__).resolve().parents[1] / "start.sh", self.root / "start.sh")
@@ -529,7 +449,7 @@ with nomad_flutter.build_lock(Path(sys.argv[1])):
             'test -f out/.build.lock/pid || exit 42\nprintf "%s" "$*" > called\n')
         for options, variant in (([], "release"),
                                  (["debug"], "debug"), (["release"], "release")):
-            subprocess.run([shutil.which("bash"), "start.sh", "flutter", *options],
+            subprocess.run([shutil.which("bash"), "start.sh", "nomad_flutter", *options],
                            cwd=self.root, check=True, timeout=20)
             self.assertEqual((self.root / "called").read_text(),
                              f"nomad_flutter build package --variant {variant} --env prod --sync-sdk")

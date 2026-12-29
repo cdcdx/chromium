@@ -240,6 +240,13 @@ VS/SDK 版本解析使用当前 Chromium 的 `build/vs_toolchain.py`，不在外
 直接使用 `build.ps1` 或 `build.sh` 时，省略环境沿用 SIT，省略配置则 macOS 使用 Debug，其他平台使用 Release。
 给这两个命令追加 `--sync-sdk --dry-run` 可以查看自动选择结果，不修改文件。仅追加 `--sync-sdk` 则执行同步并构建。
 
+两款 Flutter 浏览器分别读取自己的 `apps/browser/pubspec.yaml`。同级网盘仓库用于核对 Git 来源和复用同仓 SSH 连接，实际依赖按远端分支解析，本地未提交改动不会进入构建。
+
+| 浏览器 | 同级网盘目录 | Git 仓库 | PC 分支 |
+| --- | --- | --- | --- |
+| `nomad_flutter` | `photon-flutter-nomad` | `photon/photon-flutter.git` | `feature/ember-brower-pc` |
+| `panda_flutter` | `photon-flutter-panda` | `photon/panda-cloud-flutter.git` | `embed-browser-pc` |
+
 Windows 构建会核对网盘 PC 分支的最新提交。新版本尚未检出时，脚本优先从 Pub 的 Git 镜像准备工作副本，镜像缺少该提交时从远端拉取。
 构建期间临时解析网盘依赖，结束后恢复原有 `pubspec.lock`。普通 PowerShell 缺少符号链接权限时，脚本会尝试用目录联接生成 Windows 插件链接。
 两个启动脚本共用 `out/.build.lock`，编译成功后将完整应用打包到工作区根目录的
