@@ -54,9 +54,9 @@ def paths(env, *folders):
 
 
 @contextmanager
-def build_lock(root):
+def build_lock(root, name):
     # Direct builds share the same Flutter runner and packaging input across environments.
-    lock = root / "out" / ("nomad_flutter.windows.lock" if os.name == "nt" else "nomad_flutter.lock")
+    lock = root / "out" / (f"{name}.windows.lock" if os.name == "nt" else f"{name}.lock")
     lock.parent.mkdir(exist_ok=True)
     with lock.open("a+b") as stream:
         if os.name != "nt":
@@ -293,27 +293,103 @@ def mac_sources(project):
         yield stage
 
 
-def build_mac(project, env, variant):
+def app_name(project):
+    """产品名跟随工程配置：macOS 取 AppInfo.xcconfig，Windows 取顶层 CMake 的 BINARY_NAME。"""
+    macos = project / "apps/browser/macos/Runner/Configs/AppInfo.xcconfig"
+    if macos.is_file():
+        for line in macos.read_text("utf-8").splitlines():
+            key, separator, value = line.partition("=")
+            if separator and key.strip() == "PRODUCT_NAME" and value.strip():
+                return value.strip()
+    cmake = project / "apps/browser/windows/CMakeLists.txt"
+    if cmake.is_file():
+        found = re.search(r'(?m)^set\(BINARY_NAME\s+"?([^")\s]+)"?\)', cmake.read_text("utf-8"))
+        if found:
+            return found.group(1)
+    raise ValueError(f"无法确认 {project.name} 的浏览器产品名")
+
+
+def flutter_root(root, project):
+    """Flutter SDK 优先进本仓 .tooling；未初始化时复用工作区里版本一致的 SDK。"""
+    local = project / ".tooling/flutter-sdk"
+    if (local / "bin/flutter").is_file():
+        return local
+    wanted = read_json(project / "tools/sdk-lock.json").get("flutterVersion")
+    for candidate in sorted(root.glob("*/.tooling/flutter-sdk")):
+        metadata = candidate / "bin/cache/flutter.version.json"
+        if not ((candidate / "bin/flutter").is_file() and metadata.is_file()):
+            continue
+        if read_json(metadata).get("frameworkVersion") == wanted:
+            return candidate
+    raise ValueError(f"缺少 Flutter {wanted} SDK：请先在 {project.name} 运行 tools/bootstrap.py")
+
+
+def declared_assets(lock):
+    """列出锁文件声明的第三方归档：带 cacheName 的条目才是构建脚本会缓存的压缩包。"""
+    found = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            if isinstance(node.get("sha256"), str) and node.get("cacheName"):
+                found.append((node["cacheName"], node["sha256"]))
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(read_json(lock))
+    return found
+
+
+def seed_assets(root, project):
+    """缓存缺失的归档从工作区其他工程复用，避免重复下载以及上游归档重新生成导致摘要不符。"""
+    for lock in sorted((project / "tools").glob("*-lock.json")):
+        for name, wanted in declared_assets(lock):
+            target = project / ".tooling/downloads" / name
+            if target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == wanted:
+                continue
+            for candidate in sorted(root.glob(f"*/.tooling/downloads/{name}")):
+                if candidate.is_file() and hashlib.sha256(candidate.read_bytes()).hexdigest() == wanted:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(candidate, target)
+                    break
+
+
+def whisper_macos_archive(root, project):
+    """Whisper 源码归档随仓库缓存；本仓未下载时复用工作区里摘要一致的副本。"""
+    lock = read_json(project / "tools/whisper-runtime-lock.json")
+    wanted = lock["macosArm64"]["sha256"]
+    candidates = [project / f".tooling/downloads/whisper-{lock['version']}.tar.gz"]
+    candidates += sorted(root.glob(f"*/.tooling/downloads/whisper-{lock['version']}.tar.gz"))
+    for candidate in candidates:
+        if candidate.is_file() and hashlib.sha256(candidate.read_bytes()).hexdigest() == wanted:
+            return candidate
+    return None
+
+
+def build_mac(root, project, env, variant):
     apple_environment(project, env)
-    version = read_json(project / "tools/whisper-runtime-lock.json")["version"]
-    archive = project / f".tooling/downloads/whisper-{version}.tar.gz"
-    if archive.is_file():
+    seed_assets(root, project)
+    archive = whisper_macos_archive(root, project)
+    if archive:
         env.setdefault("WHISPER_MACOS_SOURCE_ARCHIVE", str(archive))
+    name = app_name(project)
     with mac_sources(project) as source:
         checked(["bash", "tools/build-browser.sh", variant], source, env)
         if source != project:
             checked([sys.executable, "tools/rotate_macos_app.py",
-                     source / "dist/ZhufengBrowser.app", project / "dist"], project, env)
+                     source / f"dist/{name}.app", project / "dist"], project, env)
             symbols = source / "dist/symbols"
             if symbols.exists():
                 shutil.copytree(symbols, project / "dist/symbols", dirs_exist_ok=True)
-    return project / "dist/ZhufengBrowser.app"
+    return project / f"dist/{name}.app"
 
 
 def build_windows(project, sdk, env, variant):
     paths(env, project / ".tooling/bin")
     if not shutil.which("nuget", path=env["PATH"]):
-        raise ValueError("请将 NuGet CLI 加入 PATH 或放到 nomad_flutter/.tooling/bin")
+        raise ValueError(f"请将 NuGet CLI 加入 PATH 或放到 {project.name}/.tooling/bin")
     # Flutter 的 jni 插件在配置桌面目标时也需要 JVM 头文件和导入库。
     jdk = project / ".tooling/jdk"
     if (jdk / "include/jni.h").is_file() and (jdk / "lib/jvm.lib").is_file():
@@ -339,14 +415,14 @@ def build_windows(project, sdk, env, variant):
             dest /= "arupa-desktop"
         if provenance.file_sha256(dest / name) != provenance.file_sha256(sdk / "kernel" / name):
             raise ValueError(f"Windows 产物中的内核组件不匹配: {name}")
-    return result / "ZhufengBrowser.exe"
+    return result / f"{app_name(project)}.exe"
 
 
 def package(root, args, product, identity, delivery):
     # Keep the runner build directory untouched and exclude older macOS apps.
     output = root / "out"
     output.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="nomad-flutter-", dir=output) as work:
+    with tempfile.TemporaryDirectory(prefix=identity["project"].replace("_", "-") + "-", dir=output) as work:
         payload = Path(work) / "payload"
         if identity["os"] == "mac":
             payload.mkdir()
@@ -364,7 +440,7 @@ def build_environment(project, backend):
         keys = Path(configured).expanduser() if configured else project / "secrets/ie-dns-client.json"
         if not keys.is_file():
             raise ValueError("生产构建需要有效的 NOMAD_IE_PROD_KEYS 文件路径，"
-                             "或在 nomad_flutter/secrets/ie-dns-client.json 放置生产配置")
+                             f"或在 {project.name}/secrets/ie-dns-client.json 放置生产配置")
         # The child may compile in a temporary checkout with a different working directory.
         env["NOMAD_IE_PROD_KEYS"] = str(keys.resolve())
     return env
@@ -372,29 +448,30 @@ def build_environment(project, backend):
 
 def run(root, args, parser, host_cpu):
     target = args.os or fetch.HOST_OS
+    name = args.project
     supported = BUILDER_ARCHES.get(target, ())
     if not supported:
-        parser.error(f"nomad_flutter 不支持目标系统 {target}")
+        parser.error(f"{name} 不支持目标系统 {target}")
     arch = args.arch or (host_cpu if target == fetch.HOST_OS else supported[0])
     if arch not in supported:
-        parser.error(f"nomad_flutter 构建器不支持 {target}/{arch}，{target} 支持 {', '.join(supported)}")
+        parser.error(f"{name} 构建器不支持 {target}/{arch}，{target} 支持 {', '.join(supported)}")
     if args.actions not in ([], ["build"], ["build", "package"]) or args.dmg or args.zip or args.link != "static":
-        parser.error("nomad_flutter 仅支持静态 SDK 的 build 或 build package 动作")
+        parser.error(f"{name} 仅支持静态 SDK 的 build 或 build package 动作")
     if (args.num is not None and args.num < 1) or args.keep < 0:
         parser.error("--num 必须大于 0，--keep 不能为负数")
     if args.no_netdisk:
-        parser.error("nomad_flutter 构建必须包含网盘")
+        parser.error(f"{name} 构建必须包含网盘")
     backend = args.env or "test"
-    project = root / "nomad_flutter"
+    project = root / name
     version = fetch.chromium_version()
     if args.ver and args.ver != version:
         parser.error("指定版本与 Chromium 版本不一致")
     if not args.dry_run and (target, arch) != (fetch.HOST_OS, host_cpu):
-        parser.error(f"nomad_flutter {target}/{arch} 需要对应系统和架构的宿主，当前为 {fetch.HOST_OS}/{host_cpu}")
-    identity = {"project": "nomad_flutter", "os": target, "arch": arch,
+        parser.error(f"{name} {target}/{arch} 需要对应系统和架构的宿主，当前为 {fetch.HOST_OS}/{host_cpu}")
+    identity = {"project": name, "os": target, "arch": arch,
                 "version": version, "variant": args.variant, "env": backend}
     try:
-        with nullcontext() if args.dry_run else build_lock(root):
+        with nullcontext() if args.dry_run else build_lock(root, name):
             if args.sync_sdk:
                 sdk, delivery = latest_sdk(args.dist_dir, target, arch, version)
             else:
@@ -402,7 +479,7 @@ def run(root, args, parser, host_cpu):
                 delivery = lock["deliveryId"]
                 sdk = (args.delivery or args.dist_dir / Path(lock["archive"]["name"]).stem).resolve()
             label = "PROD" if backend == "prod" else "SIT"
-            print(f"[INFO] nomad_flutter {target}/{arch} {args.variant} {label} SDK {sdk}", flush=True)
+            print(f"[INFO] {name} {target}/{arch} {args.variant} {label} SDK {sdk}", flush=True)
             if args.dry_run:
                 if args.sync_sdk:
                     print(f"[INFO] 将校验并同步 {target}-{arch} SDK 锁至 {delivery}")
@@ -424,14 +501,14 @@ def run(root, args, parser, host_cpu):
 
 
 def _build(root, args, identity, sdk, delivery, env):
-    project = root / "nomad_flutter"
+    project = root / identity["project"]
     target, arch = identity["os"], identity["arch"]
     env.update(ARUPA_SDK_ROOT=str(sdk), ARUPA_TARGET_ARCH=arch, PYTHONUTF8="1")
-    env.setdefault("FLUTTER_ROOT", str(project / ".tooling/flutter-sdk"))
+    env.setdefault("FLUTTER_ROOT", str(flutter_root(root, project)))
     paths(env, Path(env["FLUTTER_ROOT"]) / "bin")
     with drive_environment(project, env) as drive:
         if target == "mac":
-            product = build_mac(project, env, args.variant)
+            product = build_mac(root, project, env, args.variant)
         elif target == "linux":
             paths(env, project / ".tooling/bin", root / "src/third_party/ninja",
                   root / "src/third_party/llvm-build/Release+Asserts/bin")
@@ -439,8 +516,9 @@ def _build(root, args, identity, sdk, delivery, env):
                      "--mode", args.variant], project, env)
             result = project / "apps/browser/build/linux" / arch / args.variant / "bundle"
             product, kernel = result / "browser", result / "data/arupa/kernel"
-            if not product.exists() and (result / "ZhufengBrowser").is_file():
-                product, kernel = result / "ZhufengBrowser", result / "arupa"
+            executable = result / app_name(project)
+            if not product.exists() and executable.is_file():
+                product, kernel = executable, result / "arupa"
             for name in ("libarupa_kernel.so", "arupa_render", ".arupa-delivery-id"):
                 if provenance.file_sha256(kernel / name) != provenance.file_sha256(sdk / "kernel" / name):
                     raise ValueError(f"Linux 产物中的内核组件不匹配: {name}")

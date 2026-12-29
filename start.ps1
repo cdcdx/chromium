@@ -1,6 +1,6 @@
 ﻿#!/usr/bin/env pwsh
 # Windows 编译入口，转发到 one.ps1 的 build 子命令。
-# 用法: .\start.ps1 [arupa|flutter|nomad|panda|publish|all] [release|debug] [test|prod] [--zip]
+# 用法: .\start.ps1 [arupa|nomad_flutter|panda_flutter|nomad_desktop|panda_desktop|publish|all] [release|debug] [test|prod] [--zip]
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $One = Join-Path $Root 'one.ps1'
@@ -73,8 +73,8 @@ if ($Positionals.Count -gt 2) { Stop-Usage '参数过多，请运行 .\start.ps1
 
 $Variant = if ($Positionals.Count -ge 1 -and $Positionals[0]) { $Positionals[0] } else { 'release' }
 $ApiEnv = if ($Positionals.Count -ge 2 -and $Positionals[1]) { $Positionals[1] } else { 'prod' }
-if ($UseZip -and $Command -notin 'nomad', 'panda', 'all') {
-    Stop-Usage '--zip 适用于 nomad、panda 和 all。'
+if ($UseZip -and $Command -notin 'nomad_desktop', 'panda_desktop', 'all') {
+    Stop-Usage '--zip 适用于 nomad_desktop、panda_desktop 和 all。'
 }
 
 # 单步执行：标题 + one.ps1 参数。失败即中止，退出码透传（对应 bash 的 set -e）。
@@ -103,36 +103,36 @@ function Invoke-ArupaPublish {
 }
 
 function Invoke-BrowserBuild {
-    param([string] $Product, [string] $Variant, [string] $EnvName, [bool] $Zip)
+    param([string] $Project, [string] $Variant, [string] $EnvName, [bool] $Zip)
 
-    $Project = "$($Product)_desktop"
     $PackageArgs = @('build', $Project, 'package', '--variant', $Variant, '--env', $EnvName)
     if ($Zip) { $PackageArgs += '--zip' }
 
-    Invoke-Step "$Product build ($Variant, $EnvName)" @('build', $Project, 'build', '--variant', $Variant, '--env', $EnvName)
-    Invoke-Step "$Product package ($Variant, $EnvName)" $PackageArgs
+    Invoke-Step "$Project build ($Variant, $EnvName)" @('build', $Project, 'build', '--variant', $Variant, '--env', $EnvName)
+    Invoke-Step "$Project package ($Variant, $EnvName)" $PackageArgs
 }
 
 function Show-Usage {
     Write-Host @'
 用法: .\start.ps1 [命令] [构建配置] [后端环境] [--zip]
 
-  arupa                             编译 + 打包 arupa 内核
-  flutter [release|debug] [test|prod]  编译 + 打包 flutter（默认 release + prod）
-  nomad [release|debug] [test|prod] 编译 + 打包 nomad（默认 release + prod）
-  panda [release|debug] [test|prod]  编译 + 打包 panda（默认 release + prod）
-  publish                           推送 arupa 交付包
-  all [release|debug] [test|prod]   编译 arupa、nomad 和 panda（默认 release + prod，panda 使用 release）
-  help                              显示本帮助
+  arupa                                     编译 + 打包 arupa 内核
+  nomad_flutter [release|debug] [test|prod]  编译 + 打包 Nomad Flutter（默认 release + prod）
+  panda_flutter [release|debug] [test|prod]  编译 + 打包 Panda Flutter（默认 release + prod）
+  nomad_desktop [release|debug] [test|prod]  编译 + 打包 Nomad 桌面版（默认 release + prod）
+  panda_desktop [release|debug] [test|prod]  编译 + 打包 Panda 桌面版（默认 release + prod）
+  publish                                   推送 arupa 交付包
+  all [release|debug] [test|prod]           编译 arupa、nomad_desktop 和 panda_desktop（默认 release + prod，panda 使用 release）
+  help                                      显示本帮助
 
 后端环境 prod 会以 --env prod 传递，生成生产包（产物目录带 -prod 后缀）。
-Nomad 和 Panda 默认生成交付目录。添加 --zip 会同时生成 ZIP。
+桌面版默认生成交付目录。添加 --zip 会同时生成 ZIP。
 熊猫网盘随 Panda 的 prod 包交付。
 '@
 }
 
 # 浏览器参数先校验，确保 all 模式也在构建内核前发现输入错误。
-if ($Command -in 'flutter', 'nomad', 'panda', 'all') {
+if ($Command -in 'nomad_flutter', 'panda_flutter', 'nomad_desktop', 'panda_desktop', 'all') {
     if ($Variant -notin 'release', 'debug') {
         Stop-Usage "未知构建配置 $Variant（可选 release / debug）"
     }
@@ -141,17 +141,17 @@ if ($Command -in 'flutter', 'nomad', 'panda', 'all') {
     }
 }
 
-$NeedsLock = $Command -in 'arupa', 'flutter', 'nomad', 'panda', 'all'
+$NeedsLock = $Command -in 'arupa', 'nomad_flutter', 'panda_flutter', 'nomad_desktop', 'panda_desktop', 'all'
 if ($NeedsLock) { Enter-BuildLock }
 try {
     switch ($Command) {
-        'flutter' {
-            Invoke-Step "nomad_flutter build + package ($Variant, $ApiEnv)" @('build', 'nomad_flutter', 'build', 'package', '--variant', $Variant, '--env', $ApiEnv, '--sync-sdk')
+        { $_ -in 'nomad_flutter', 'panda_flutter' } {
+            Invoke-Step "$Command build + package ($Variant, $ApiEnv)" @('build', $Command, 'build', 'package', '--variant', $Variant, '--env', $ApiEnv, '--sync-sdk')
         }
         'arupa' {
             Invoke-ArupaBuild
         }
-        { $_ -in 'nomad', 'panda' } {
+        { $_ -in 'nomad_desktop', 'panda_desktop' } {
             Invoke-BrowserBuild $Command $Variant $ApiEnv $UseZip
         }
         'publish' {
@@ -159,8 +159,8 @@ try {
         }
         'all' {
             Invoke-ArupaBuild
-            Invoke-BrowserBuild 'nomad' $Variant $ApiEnv $UseZip
-            Invoke-BrowserBuild 'panda' 'release' $ApiEnv $UseZip
+            Invoke-BrowserBuild 'nomad_desktop' $Variant $ApiEnv $UseZip
+            Invoke-BrowserBuild 'panda_desktop' 'release' $ApiEnv $UseZip
         }
         { $_ -in 'help', '-h', '--help' } {
             Show-Usage

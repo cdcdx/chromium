@@ -38,20 +38,20 @@ class BuildArgumentParser(argparse.ArgumentParser):
         # Direct callers of build_parser() need the same defaults as main().
         parsed = super().parse_args(args, namespace)
         if parsed.variant is None:
-            local_mac = parsed.project == "nomad_flutter" and (parsed.os or F.HOST_OS) == "mac"
+            local_mac = parsed.project in ("nomad_flutter", "panda_flutter") and (parsed.os or F.HOST_OS) == "mac"
             parsed.variant = "debug" if local_mac else "release"
         return parsed
 
 
 def build_parser():
     p = BuildArgumentParser(description=__doc__)
-    p.add_argument("project", choices=("arupa_desktop", "arupa_android", "nomad_desktop", "nomad_flutter", "nomad_android", "panda_desktop", *ALIASES))
+    p.add_argument("project", choices=("arupa_desktop", "arupa_android", "nomad_desktop", "nomad_flutter", "nomad_android", "panda_desktop", "panda_flutter", *ALIASES))
     p.add_argument("actions", nargs="*", help="gen / build / package / publish / all（默认 all；浏览器仅 build + package；publish 仅内核）")
     p.add_argument("--os", type=normalize_os, choices=tuple(MATRIX), default="")
     p.add_argument("--args", type=Path, help="build 目录内的 GN 配置；默认 build/<os>/args.gn")
     p.add_argument("--arch", choices=("x86", "x64", "arm64", "all"), default="", help="默认：桌面为当前芯片，arupa_android 为 all，Android 浏览器为 arm64")
     p.add_argument("--delivery", type=Path, help="PC 浏览器使用的桌面内核交付包")
-    p.add_argument("--sync-sdk", action="store_true", help="nomad_flutter 从 dist 校验最新匹配交付并更新本机目标的 SDK 锁")
+    p.add_argument("--sync-sdk", action="store_true", help="nomad_flutter / panda_flutter 从 dist 校验最新匹配交付并更新本机目标的 SDK 锁")
     p.add_argument("--pc-project", type=Path, help="PC 浏览器主 csproj；默认按系统定位")
     p.add_argument("--variant", choices=("debug", "release"), help="浏览器构建配置（Flutter macOS 默认 debug，其余默认 release）")
     p.add_argument("--env", choices=("test", "prod"), default=None,
@@ -491,11 +491,12 @@ def main(argv=None):
     args = p.parse_args(argv)
     F.DRY_RUN = args.dry_run
     project = ALIASES.get(args.project, args.project)
-    if args.sync_sdk and (project != "nomad_flutter" or args.delivery):
-        p.error("--sync-sdk 仅适用于 nomad_flutter，不能与 --delivery 同用")
+    args.project = project
+    if args.sync_sdk and (project not in ("nomad_flutter", "panda_flutter") or args.delivery):
+        p.error("--sync-sdk 仅适用于 nomad_flutter 和 panda_flutter，不能与 --delivery 同用")
     machine = (os.environ.get("PROCESSOR_ARCHITEW6432") if F.HOST_OS == "win" else None) or platform.machine()
     host_cpu = {"aarch64": "arm64", "amd64": "x64", "x86_64": "x64", "i386": "x86", "i686": "x86"}.get(machine.lower(), machine.lower())
-    if project == "nomad_flutter":
+    if project in ("nomad_flutter", "panda_flutter"):
         import nomad_flutter
         return nomad_flutter.run(ROOT, args, p, host_cpu)
     if args.env is None:
@@ -511,7 +512,7 @@ def main(argv=None):
         p.error("桌面项目仅支持 win/mac/linux；Android 项目仅支持 android")
     if project == "panda_desktop":
         if target_os == "mac":
-            p.error("Panda macOS 请使用 bash start.sh panda [release] [test|prod] [--dmg]")
+            p.error("Panda macOS 请使用 bash start.sh panda_desktop [release] [test|prod] [--dmg]")
         if args.env == "test" and not args.no_netdisk:
             F.log("Panda 测试包跳过熊猫网盘；网盘随生产包交付")
             args.no_netdisk = True

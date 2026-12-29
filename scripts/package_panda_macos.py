@@ -92,7 +92,7 @@ def main():
     options = parser.parse_args()
     arch = {'arm64': 'arm64', 'x86_64': 'x64'}.get(platform.machine())
     if sys.platform != 'darwin' or not arch:
-        F.err('bash start.sh panda 使用 macOS 打包器，请在 macOS ARM64 或 Intel 上运行')
+        F.err('bash start.sh panda_desktop 使用 macOS 打包器，请在 macOS ARM64 或 Intel 上运行')
     browser = ROOT / 'panda_desktop'
     packager_path = browser / 'Scripts/macos/package.py'
     if not packager_path.is_file():

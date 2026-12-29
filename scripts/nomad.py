@@ -1216,7 +1216,8 @@ def delivery_base(identity):
 
     Flutter 与桌面版可使用相同的内核版本与环境，用独立前缀分别编号和保留历史。
     """
-    product = 'nomad-flutter' if identity.get('project') == 'nomad_flutter' else 'nomad'
+    product = {'nomad_flutter': 'nomad-flutter', 'panda_flutter': 'panda-flutter'}.get(
+        identity.get('project'), 'nomad')
     name = (f"{product}-{identity['os']}-{identity['arch']}-"
             f"{identity['version']}-{identity['variant']}")
     if identity.get('env', 'test') != 'test':

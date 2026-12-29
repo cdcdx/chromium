@@ -216,14 +216,14 @@ VS/SDK 版本解析使用当前 Chromium 的 `build/vs_toolchain.py`，不在外
 | 入口 | 项目 | 目标系统 | CPU |
 |---|---|---|---|
 | `build.ps1` | `arupa_desktop` / `nomad_desktop` | win | x86 / x64 / arm64 |
-| `build.ps1` | `nomad_flutter` | win | x64 |
+| `build.ps1` | `nomad_flutter` / `panda_flutter` | win | x64 |
 | `build.sh` | `arupa_desktop` / `nomad_desktop` | macos（别名 mac） | x64 / arm64 |
 | `build.sh` | `arupa_desktop` / `nomad_desktop` | linux | x86 / x64 / arm64 |
 | `build.sh` | `arupa_android` / `nomad_android` | android | x64 / arm64 |
-| `build.sh` | `nomad_flutter` | mac / win（Git Bash） | arm64 / x64 |
-| `build.sh` | `nomad_flutter` | linux | x64 / arm64（需有对应架构的 SDK 交付） |
+| `build.sh` | `nomad_flutter` / `panda_flutter` | mac / win（Git Bash） | arm64 / x64 |
+| `build.sh` | `nomad_flutter` / `panda_flutter` | linux | x64 / arm64（需有对应架构的 SDK 交付） |
 
-在工作区根目录运行 `.\start.ps1 flutter [release|debug] [test|prod]`（Windows PowerShell）或 `bash start.sh flutter [release|debug] [test|prod]`（Bash）。
+在工作区根目录运行 `.\start.ps1 nomad_flutter [release|debug] [test|prod]`（Windows PowerShell）或 `bash start.sh nomad_flutter [release|debug] [test|prod]`（Bash）；Panda 把命令换成 `panda_flutter` 即可。
 两个入口均默认编译并打包 `release prod`。只写 `debug` 时使用生产 API。要使用测试 API（SIT），请显式指定 `release test` 或 `debug test`。各组合均包含网盘。
 生产构建优先从 `NOMAD_IE_PROD_KEYS` 指向的本机文件读取逐风浏览器配置。未设置时读取本机的 `nomad_flutter/secrets/ie-dns-client.json`。
 文件缺失或配置无效时构建失败。测试构建忽略此生产配置，即使当前终端已设置该变量。
@@ -434,20 +434,20 @@ Photon 源码目录下的 `.env.production.local`。只有 Photon 的生产编�
 `--no-web` 仅跳过 WebUI，不跳过网盘；如需纯浏览器包，显式使用 `--no-netdisk`。
 Linux 使用原生 Node-API 出帧桥、共享内存和 Unix socket，构建需要 C++20 编译器及 Node-API 头文件（如 libnode-dev，或设置 NODE_API_INCLUDE_DIR）。
 Electron/播放器的动态库优先从模块自身目录加载。其他未列出的架构保留纯浏览器打包行为。
-macOS 下 `bash start.sh nomad` 默认交付 `.app`，`bash start.sh nomad --dmg` 会生成 DMG。
+macOS 下 `bash start.sh nomad_desktop` 默认交付 `.app`，`bash start.sh nomad_desktop --dmg` 会生成 DMG。
 直接调用 `bash build.sh nomad_desktop package --dmg` 可将已完成的对应构建封装为 DMG。
 三端的 Nomad 和 Panda 默认构建 `release prod`。
 `all` 默认使用生产环境，显式指定后端环境时两款浏览器共用该环境。Panda 使用 Release 构建配置。
-显式运行 `bash start.sh nomad release test` 构建 Nomad 测试包。
+显式运行 `bash start.sh nomad_desktop release test` 构建 Nomad 测试包。
 Panda 生产包使用 `photon-desktop-panda` 的 `feat/browser-embedded` 分支构建网盘。
-显式运行 `bash start.sh panda release test` 可构建不含网盘的测试包。
-在 macOS 上运行 `bash start.sh panda`，交付带网盘的签名 Panda 生产 `.app`。
-`bash start.sh panda --dmg` 交付 DMG。两款浏览器的 `--dmg` 都可以跟在配置和环境之后，
-例如 `bash start.sh panda release prod --dmg`。Panda 和 Nomad 的产物都直接放在 `dist/` 的编号交付目录中，
+显式运行 `bash start.sh panda_desktop release test` 可构建不含网盘的测试包。
+在 macOS 上运行 `bash start.sh panda_desktop`，交付带网盘的签名 Panda 生产 `.app`。
+`bash start.sh panda_desktop --dmg` 交付 DMG。两款浏览器的 `--dmg` 都可以跟在配置和环境之后，
+例如 `bash start.sh panda_desktop release prod --dmg`。Panda 和 Nomad 的产物都直接放在 `dist/` 的编号交付目录中，
 例如 `dist/panda-mac-arm64-154.0.8037.21-release-prod-1/`。生产包目录名额外带 `-prod`。
-Linux 和 Windows Bash 中，`bash start.sh nomad`、`bash start.sh panda` 默认交付打包目录，
-追加 `--zip` 会同时生成同名 ZIP。Windows PowerShell 使用 `./start.ps1 nomad` 或
-`./start.ps1 panda`，同样支持 `--zip`。Release 符号包独立于可分发 ZIP。
+Linux 和 Windows Bash 中，`bash start.sh nomad_desktop`、`bash start.sh panda_desktop` 默认交付打包目录，
+追加 `--zip` 会同时生成同名 ZIP。Windows PowerShell 使用 `./start.ps1 nomad_desktop` 或
+`./start.ps1 panda_desktop`，同样支持 `--zip`。Release 符号包独立于可分发 ZIP。
 也可在目标平台运行 `python3 scripts/netdisk.py panda_desktop out/panda-netdisk --env prod`，
 单独构建交给平台打包器的网盘模块。构建需要熊猫网盘的生产客服配置与私有 npm 依赖权限。
 网盘与播放器使用同一份 Electron 可执行文件，播放器保持独立进程，并通过运行时参数设置名称、图标和窗口身份。
